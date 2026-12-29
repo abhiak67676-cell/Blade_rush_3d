@@ -705,6 +705,27 @@ export async function performAntiCheatAction(
   );
 }
 
+const OFFLINE_ROOMS_KEY = 'blade_arena_offline_rooms_v1';
+
+function readOfflineRooms(): Record<string, { room: RoomDoc; members: RoomMemberDoc[] }> {
+  try {
+    if (typeof localStorage === 'undefined') return {};
+    const raw = localStorage.getItem(OFFLINE_ROOMS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeOfflineRooms(data: Record<string, { room: RoomDoc; members: RoomMemberDoc[] }>): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(OFFLINE_ROOMS_KEY, JSON.stringify(data));
+  } catch {}
+}
+
 export async function createMultiplayerRoom(params: {
   name: string;
   visibility: RoomVisibility;
@@ -713,16 +734,58 @@ export async function createMultiplayerRoom(params: {
   characterName: string;
   knifeLabel: string;
 }): Promise<RoomDoc> {
-  const res = await apiFetch<{ room: RoomDoc }>('/api/rooms', {
-    method: 'POST',
-    body: JSON.stringify(params),
-  });
-  return res.room;
+  try {
+    const res = await apiFetch<{ room: RoomDoc }>('/api/rooms', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    });
+    return res.room;
+  } catch (err) {
+    if (!isBackendUnavailableError(err)) throw err;
+    const roomCode = Math.random().toString(36).slice(2, 8).toUpperCase();
+    const room: RoomDoc = {
+      roomCode,
+      name: params.name || `${params.hostName}'s Room`,
+      hostUid: 'offline_host',
+      hostName: params.hostName,
+      visibility: params.visibility,
+      costPaid: params.visibility === 'worldwide' ? 500_000 : 10_000,
+      difficulty: params.difficulty,
+      waveNumber: 1,
+      status: 'active',
+    };
+    const member: RoomMemberDoc = {
+      uid: 'offline_host',
+      roomCode,
+      displayName: params.hostName,
+      status: 'approved',
+      characterName: params.characterName,
+      knifeLabel: params.knifeLabel,
+      x: 0,
+      y: 0,
+      z: 12,
+      yaw: 0,
+      health: 100,
+      kills: 0,
+    };
+    const rooms = readOfflineRooms();
+    rooms[roomCode] = { room, members: [member] };
+    writeOfflineRooms(rooms);
+    return room;
+  }
 }
 
 export async function listWorldwideRooms(): Promise<RoomDoc[]> {
-  const res = await apiFetch<{ rooms: RoomDoc[] }>('/api/rooms/worldwide');
-  return res.rooms || [];
+  try {
+    const res = await apiFetch<{ rooms: RoomDoc[] }>('/api/rooms/worldwide');
+    return res.rooms || [];
+  } catch (err) {
+    if (!isBackendUnavailableError(err)) throw err;
+    const rooms = readOfflineRooms();
+    return Object.values(rooms)
+      .map((r) => r.room)
+      .filter((r) => r.visibility === 'worldwide' && r.status === 'active');
+  }
 }
 
 export async function joinRoomByCode(params: {
@@ -731,10 +794,39 @@ export async function joinRoomByCode(params: {
   characterName: string;
   knifeLabel: string;
 }): Promise<{ room: RoomDoc; myStatus: MemberStatus }> {
-  return apiFetch<{ room: RoomDoc; myStatus: MemberStatus }>('/api/rooms/join', {
-    method: 'POST',
-    body: JSON.stringify(params),
-  });
+  const code = params.roomCode.trim().toUpperCase();
+  try {
+    return await apiFetch<{ room: RoomDoc; myStatus: MemberStatus }>('/api/rooms/join', {
+      method: 'POST',
+      body: JSON.stringify({ ...params, roomCode: code }),
+    });
+  } catch (err) {
+    if (!isBackendUnavailableError(err)) throw err;
+    const rooms = readOfflineRooms();
+    const target = rooms[code];
+    if (!target) {
+      throw new Error('Room not found. Check the code and try again.');
+    }
+    const member: RoomMemberDoc = {
+      uid: 'offline_guest_' + Math.random().toString(36).slice(2, 6),
+      roomCode: code,
+      displayName: params.displayName,
+      status: 'approved',
+      characterName: params.characterName,
+      knifeLabel: params.knifeLabel,
+      x: 2,
+      y: 0,
+      z: 12,
+      yaw: 0,
+      health: 100,
+      kills: 0,
+    };
+    if (!target.members.some((m) => m.displayName === params.displayName)) {
+      target.members.push(member);
+      writeOfflineRooms(rooms);
+    }
+    return { room: target.room, myStatus: 'approved' };
+  }
 }
 
 export async function setMemberStatus(
@@ -742,10 +834,21 @@ export async function setMemberStatus(
   memberUid: string,
   status: MemberStatus
 ): Promise<void> {
-  await apiFetch<{ ok: boolean }>(`/api/rooms/${encodeURIComponent(roomCode)}/member-status`, {
-    method: 'POST',
-    body: JSON.stringify({ memberUid, status }),
-  });
+  try {
+    await apiFetch<{ ok: boolean }>(`/api/rooms/${encodeURIComponent(roomCode)}/member-status`, {
+      method: 'POST',
+      body: JSON.stringify({ memberUid, status }),
+    });
+  } catch (err) {
+    if (!isBackendUnavailableError(err)) throw err;
+    const code = roomCode.toUpperCase();
+    const rooms = readOfflineRooms();
+    const target = rooms[code];
+    if (target) {
+      target.members = target.members.map((m) => (m.uid === memberUid ? { ...m, status } : m));
+      writeOfflineRooms(rooms);
+    }
+  }
 }
 
 export async function pushMyPresence(
@@ -773,15 +876,31 @@ export async function pushMyPresence(
 }
 
 export async function leaveRoom(roomCode: string): Promise<void> {
-  await apiFetch<{ ok: boolean }>(`/api/rooms/${encodeURIComponent(roomCode)}/leave`, {
-    method: 'POST',
-  });
+  try {
+    await apiFetch<{ ok: boolean }>(`/api/rooms/${encodeURIComponent(roomCode)}/leave`, {
+      method: 'POST',
+    });
+  } catch (err) {
+    if (!isBackendUnavailableError(err)) throw err;
+    const code = roomCode.toUpperCase();
+    const rooms = readOfflineRooms();
+    delete rooms[code];
+    writeOfflineRooms(rooms);
+  }
 }
 
 export async function closeRoom(roomCode: string): Promise<void> {
-  await apiFetch<{ ok: boolean }>(`/api/rooms/${encodeURIComponent(roomCode)}/close`, {
-    method: 'POST',
-  });
+  try {
+    await apiFetch<{ ok: boolean }>(`/api/rooms/${encodeURIComponent(roomCode)}/close`, {
+      method: 'POST',
+    });
+  } catch (err) {
+    if (!isBackendUnavailableError(err)) throw err;
+    const code = roomCode.toUpperCase();
+    const rooms = readOfflineRooms();
+    delete rooms[code];
+    writeOfflineRooms(rooms);
+  }
 }
 
 export function subscribeRoomState(
@@ -801,7 +920,14 @@ export function subscribeRoomState(
       }
       onData(res.room, res.members || []);
     } catch {
-      if (!stopped) onData(null, []);
+      if (stopped) return;
+      const rooms = readOfflineRooms();
+      const target = rooms[roomCode.toUpperCase()];
+      if (target) {
+        onData(target.room, target.members);
+      } else {
+        onData(null, []);
+      }
     }
   };
   poll();
