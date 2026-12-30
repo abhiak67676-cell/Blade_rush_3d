@@ -540,9 +540,6 @@ export default function App() {
       const res = await claimDailyLoginBonus();
       engineRef.current?.applyServerSave(res.save);
       engineRef.current?.playDailyClaimFx(res.claim);
-      if (res.offlineOnly) {
-        setDailyError('Saved on this device only — reconnect to the live server to sync your streak across devices.');
-      }
       setDailyLastClaim(res.claim);
       return res.claim;
     } catch (err) {

@@ -397,7 +397,9 @@ function loadStore(): ArenaStore {
       process.env.SESSION_SECRET?.trim() ||
       (typeof parsed?.sessionSecret === 'string' && parsed.sessionSecret.length >= 32
         ? parsed.sessionSecret
-        : crypto.randomBytes(32).toString('hex')),
+        : IS_SERVERLESS
+          ? crypto.createHash('sha256').update(`${OWNER_BOOTSTRAP_HASH}:blade-arena-serverless`).digest('hex')
+          : crypto.randomBytes(32).toString('hex')),
     accounts: parsed?.accounts && typeof parsed.accounts === 'object' ? { ...parsed.accounts } : {},
     grants: parsed?.grants && typeof parsed.grants === 'object' ? { ...parsed.grants } : {},
     bans: parsed?.bans && typeof parsed.bans === 'object' ? { ...parsed.bans } : {},
@@ -576,9 +578,12 @@ function getSessionSecret(): string {
 }
 
 function signSessionToken(usernameKey: string): string {
+  const acc = store.accounts[usernameKey];
   const payload = Buffer.from(
     JSON.stringify({
       sub: usernameKey,
+      ...(acc?.username ? { u: acc.username } : {}),
+      ...(acc?.email ? { e: acc.email } : {}),
       exp: Date.now() + SESSION_TTL_MS,
     }),
     'utf8'
@@ -590,7 +595,7 @@ function signSessionToken(usernameKey: string): string {
   return `${payload}.${sig}`;
 }
 
-function verifySessionToken(token: string): { sub: string; exp: number } | null {
+function verifySessionToken(token: string): { sub: string; u?: string; e?: string; exp: number } | null {
   try {
     const parts = token.split('.');
     if (parts.length !== 2) return null;
@@ -606,10 +611,12 @@ function verifySessionToken(token: string): { sub: string; exp: number } | null 
     }
     const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
       sub?: string;
+      u?: string;
+      e?: string;
       exp?: number;
     };
     if (!decoded?.sub || !decoded?.exp || Date.now() > decoded.exp) return null;
-    return { sub: decoded.sub, exp: decoded.exp };
+    return { sub: decoded.sub, u: decoded.u, e: decoded.e, exp: decoded.exp };
   } catch {
     return null;
   }
@@ -812,7 +819,22 @@ function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunctio
     res.status(401).json({ error: 'Guest session expired. Please sign in again.' });
     return;
   }
-  const account = store.accounts[decoded.sub];
+  let account = store.accounts[decoded.sub];
+  if (!account && IS_SERVERLESS && /^[a-z0-9_]{3,64}$/.test(decoded.sub)) {
+    const now = Date.now();
+    const { salt, passwordHash } = hashPassword(crypto.randomBytes(16).toString('hex'));
+    account = {
+      username: decoded.u || decoded.sub,
+      usernameKey: decoded.sub,
+      ...(decoded.e ? { email: decoded.e } : {}),
+      salt,
+      passwordHash,
+      saveData: defaultSave(),
+      createdAt: now,
+      updatedAt: now,
+    };
+    store.accounts[decoded.sub] = account;
+  }
   if (!account) {
     res.status(401).json({ error: 'Guest account not found.' });
     return;
@@ -2767,6 +2789,13 @@ export function createApiApp(hooksOverride?: Partial<ServerRealtimeHooks>): expr
   // Return structured JSON 404 for unknown /api routes instead of falling through to SPA HTML
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API route not found.' });
+  });
+
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('Express API error:', err);
+    if (!res.headersSent) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Internal server error.' });
+    }
   });
 
   return app;

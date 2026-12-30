@@ -1,5 +1,6 @@
 import { OWNER_USERNAME, OWNER_USERNAME_KEY, normalizeUsernameKey, type DifficultyId } from './gameData';
 import {
+  ApiRequestError,
   apiFetch,
   getActiveOfflineUsername,
   getInMemoryAuthToken,
@@ -757,6 +758,9 @@ export async function createMultiplayerRoom(params: {
   knifeLabel: string;
 }): Promise<RoomDoc> {
   try {
+    if (!getInMemoryAuthToken()) {
+      throw new ApiRequestError('Offline session', 401, false);
+    }
     const res = await apiFetch<{ room: RoomDoc }>('/api/rooms', {
       method: 'POST',
       body: JSON.stringify(params),
@@ -784,7 +788,11 @@ export async function createMultiplayerRoom(params: {
     writeOfflineRooms(rooms);
     return res.room;
   } catch (err) {
-    if (!isBackendUnavailableError(err)) throw err;
+    const canFallback =
+      isBackendUnavailableError(err) ||
+      (err instanceof ApiRequestError &&
+        (err.status === 401 || err.status === 404 || (err.status ?? 0) >= 500));
+    if (!canFallback) throw err;
     const roomCode = Math.random().toString(36).slice(2, 8).toUpperCase();
     const room: RoomDoc = {
       roomCode,
@@ -820,10 +828,17 @@ export async function createMultiplayerRoom(params: {
 
 export async function listWorldwideRooms(): Promise<RoomDoc[]> {
   try {
+    if (!getInMemoryAuthToken()) {
+      throw new ApiRequestError('Offline session', 401, false);
+    }
     const res = await apiFetch<{ rooms: RoomDoc[] }>('/api/rooms/worldwide');
     return res.rooms || [];
   } catch (err) {
-    if (!isBackendUnavailableError(err)) throw err;
+    const canFallback =
+      isBackendUnavailableError(err) ||
+      (err instanceof ApiRequestError &&
+        (err.status === 401 || err.status === 404 || (err.status ?? 0) >= 500));
+    if (!canFallback) throw err;
     const rooms = readOfflineRooms();
     return Object.values(rooms)
       .map((r) => r.room)
@@ -839,12 +854,18 @@ export async function joinRoomByCode(params: {
 }): Promise<{ room: RoomDoc; myStatus: MemberStatus }> {
   const code = params.roomCode.trim().toUpperCase();
   try {
+    if (!getInMemoryAuthToken()) {
+      throw new ApiRequestError('Offline session', 401, false);
+    }
     return await apiFetch<{ room: RoomDoc; myStatus: MemberStatus }>('/api/rooms/join', {
       method: 'POST',
       body: JSON.stringify({ ...params, roomCode: code }),
     });
   } catch (err) {
-    if (!isBackendUnavailableError(err)) throw err;
+    const canFallback =
+      isBackendUnavailableError(err) ||
+      (err instanceof ApiRequestError && (err.status === 401 || (err.status ?? 0) >= 500));
+    if (!canFallback) throw err;
     const rooms = readOfflineRooms();
     const target = rooms[code];
     if (!target) {
@@ -1352,28 +1373,55 @@ export async function claimDailyLoginBonus(): Promise<{
   claim: import('./dailyLogin').DailyLoginClaimResult;
   offlineOnly?: boolean;
 }> {
-  const { ApiRequestError, apiFetch, isBackendUnavailableMode, probeBackendHealth } = await import('./guestAuth');
+  const {
+    ApiRequestError,
+    apiFetch,
+    getInMemoryAuthToken,
+    isBackendUnavailableError,
+    isBackendUnavailableMode,
+    probeBackendHealth,
+  } = await import('./guestAuth');
   const { applyDailyLoginClaim, loadSave, persistSave } = await import('./gameData');
 
+  const getActiveAccountKey = () => {
+    try {
+      return typeof localStorage !== 'undefined'
+        ? localStorage.getItem('blade_arena_offline_active_user_v1')
+        : null;
+    } catch {
+      return null;
+    }
+  };
+
   const tryOffline = () => {
-    const res = applyDailyLoginClaim(loadSave(), new Date());
+    const accountKey = getActiveAccountKey();
+    const res = applyDailyLoginClaim(loadSave(accountKey), new Date());
     if (!res) {
       throw new ApiRequestError("Already claimed today's daily login bonus!", 409, true);
     }
-    persistSave(res.nextSave);
+    persistSave(res.nextSave, accountKey);
     return { ok: true, save: res.nextSave, claim: res.claim, offlineOnly: true };
   };
 
-  if (isBackendUnavailableMode()) {
-    const healthy = await probeBackendHealth();
+  if (isBackendUnavailableMode() || !getInMemoryAuthToken()) {
+    const healthy = getInMemoryAuthToken() ? await probeBackendHealth() : false;
     if (!healthy) return tryOffline();
   }
 
-  return apiFetch<{
-    ok: boolean;
-    save: import('./gameData').SaveData;
-    claim: import('./dailyLogin').DailyLoginClaimResult;
-  }>('/api/daily-login/claim', { method: 'POST' });
+  try {
+    return await apiFetch<{
+      ok: boolean;
+      save: import('./gameData').SaveData;
+      claim: import('./dailyLogin').DailyLoginClaimResult;
+    }>('/api/daily-login/claim', { method: 'POST' });
+  } catch (err) {
+    const canFallback =
+      isBackendUnavailableError(err) ||
+      (err instanceof ApiRequestError &&
+        (err.status === 401 || err.status === 404 || (err.status ?? 0) >= 500));
+    if (canFallback) return tryOffline();
+    throw err;
+  }
 }
 
 export async function buyNextDayLoginReward(): Promise<{
@@ -1382,26 +1430,57 @@ export async function buyNextDayLoginReward(): Promise<{
   claim: import('./dailyLogin').DailyLoginClaimResult;
   offlineOnly?: boolean;
 }> {
-  const { ApiRequestError, apiFetch, isBackendUnavailableMode, probeBackendHealth } = await import('./guestAuth');
+  const {
+    ApiRequestError,
+    apiFetch,
+    getInMemoryAuthToken,
+    isBackendUnavailableError,
+    isBackendUnavailableMode,
+    probeBackendHealth,
+  } = await import('./guestAuth');
   const { buyNextDayReward, loadSave, persistSave } = await import('./gameData');
 
-  const tryOffline = () => {
-    const res = buyNextDayReward(loadSave(), new Date());
-    if (!res) {
-      throw new ApiRequestError("Insufficient coins! Need 100M coins for normal days or 1B coins for Day 7 Mythic reward.", 400, true);
+  const getActiveAccountKey = () => {
+    try {
+      return typeof localStorage !== 'undefined'
+        ? localStorage.getItem('blade_arena_offline_active_user_v1')
+        : null;
+    } catch {
+      return null;
     }
-    persistSave(res.nextSave);
+  };
+
+  const tryOffline = () => {
+    const accountKey = getActiveAccountKey();
+    const res = buyNextDayReward(loadSave(accountKey), new Date());
+    if (!res) {
+      throw new ApiRequestError(
+        'Insufficient coins! Need 100M coins for normal days or 1B coins for Day 7 Mythic reward.',
+        400,
+        true
+      );
+    }
+    persistSave(res.nextSave, accountKey);
     return { ok: true, save: res.nextSave, claim: res.claim, offlineOnly: true };
   };
 
-  if (isBackendUnavailableMode()) {
-    const healthy = await probeBackendHealth();
+  if (isBackendUnavailableMode() || !getInMemoryAuthToken()) {
+    const healthy = getInMemoryAuthToken() ? await probeBackendHealth() : false;
     if (!healthy) return tryOffline();
   }
 
-  return apiFetch<{
-    ok: boolean;
-    save: import('./gameData').SaveData;
-    claim: import('./dailyLogin').DailyLoginClaimResult;
-  }>('/api/daily-login/buy-next', { method: 'POST' });
+  try {
+    return await apiFetch<{
+      ok: boolean;
+      save: import('./gameData').SaveData;
+      claim: import('./dailyLogin').DailyLoginClaimResult;
+    }>('/api/daily-login/buy-next', { method: 'POST' });
+  } catch (err) {
+    const canFallback =
+      isBackendUnavailableError(err) ||
+      (err instanceof ApiRequestError &&
+        (err.status === 401 || err.status === 404 || (err.status ?? 0) >= 500));
+    if (canFallback) return tryOffline();
+    throw err;
+  }
 }

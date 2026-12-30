@@ -328,7 +328,7 @@ export function isBackendUnavailableError(err: unknown): boolean {
     ) {
       return true;
     }
-    if (err.status === 404 && !err.hasJsonError) {
+    if ((err.status === 404 || err.status === 500) && !err.hasJsonError) {
       return true;
     }
     return false;
@@ -382,8 +382,8 @@ export async function apiFetch<T>(url: string, init: RequestInit = {}): Promise<
         : '';
     const msg = hasJsonError
       ? (body as { error: string }).error
-      : res.status === 404
-        ? 'Live backend route not found (404) — make sure you are on the live server URL and refresh the page.'
+      : res.status === 404 || res.status >= 500
+        ? 'Live backend unavailable — using local mode.'
         : `Request failed (${res.status})`;
     if (res.status === 405 || res.status === 501) {
       backendUnavailable = true;
