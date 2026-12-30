@@ -3,7 +3,6 @@ import { Eye, EyeOff, HelpCircle, ShieldCheck, Mail, Lock, LogIn, UserPlus } fro
 import {
   firebaseEmailLogin,
   firebaseEmailRegister,
-  firebaseGoogleLogin,
 } from '../game/firebaseAuth';
 import { type GuestAuthSession } from '../game/guestAuth';
 import { GuideBenModal } from './GuideBenModal';
@@ -43,21 +42,7 @@ export function GuestAuthModal({ onAuthenticated }: GuestAuthModalProps) {
           : await firebaseEmailLogin(cleanEmail, password);
       onAuthenticated(session);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Firebase authentication failed.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleGoogleAuth = async () => {
-    if (busy) return;
-    setError('');
-    setBusy(true);
-    try {
-      const session = await firebaseGoogleLogin();
-      onAuthenticated(session);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Google Sign-In failed.');
+      setError(err instanceof Error ? err.message : 'Authentication failed.');
     } finally {
       setBusy(false);
     }
@@ -78,7 +63,7 @@ export function GuestAuthModal({ onAuthenticated }: GuestAuthModalProps) {
               Blade Arena 3D
             </h1>
             <p className="text-xs text-slate-300">
-              Sign in with your Gmail or Firebase account to sync progress
+              Sign in or register with your Gmail to save progress &amp; play online
             </p>
           </div>
         </div>
@@ -117,41 +102,7 @@ export function GuestAuthModal({ onAuthenticated }: GuestAuthModalProps) {
           </button>
         </div>
 
-        {/* Google OAuth Button */}
-        <button
-          type="button"
-          disabled={busy}
-          onClick={handleGoogleAuth}
-          className="mt-4 w-full py-2.5 px-4 rounded-xl bg-white hover:bg-slate-100 text-slate-900 font-bold text-xs sm:text-sm flex items-center justify-center gap-2.5 transition-colors cursor-pointer shadow disabled:opacity-50"
-        >
-          <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24">
-            <path
-              fill="#4285F4"
-              d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.66-5.17 3.66-9.17z"
-            />
-            <path
-              fill="#34A853"
-              d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.1-6.72-4.93H1.19v3.15C3.17 21.32 7.25 24 12 24z"
-            />
-            <path
-              fill="#FBBC05"
-              d="M5.28 14.27c-.25-.72-.38-1.49-.38-2.27s.13-1.55.38-2.27V6.58H1.19C.43 8.1 0 9.99 0 12s.43 3.9 1.19 5.42l4.09-3.15z"
-            />
-            <path
-              fill="#EA4335"
-              d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.25 0 3.17 2.68 1.19 6.58l4.09 3.15c.95-2.83 3.6-4.98 6.72-4.98z"
-            />
-          </svg>
-          <span>Continue with Google / Gmail</span>
-        </button>
-
-        <div className="flex items-center my-3 text-[11px] text-slate-500 uppercase tracking-widest font-mono-num">
-          <div className="flex-1 border-t border-white/10" />
-          <span className="px-2">or email</span>
-          <div className="flex-1 border-t border-white/10" />
-        </div>
-
-        <form onSubmit={handleSubmit} className="flex flex-col gap-3">
+        <form onSubmit={handleSubmit} className="mt-4 flex flex-col gap-3">
           <label className="flex flex-col gap-1">
             <span className="text-xs font-semibold text-slate-200">Gmail / Email Address</span>
             <div className="relative">
@@ -179,7 +130,7 @@ export function GuestAuthModal({ onAuthenticated }: GuestAuthModalProps) {
                 autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="At least 6 characters"
+                placeholder="At least 4 characters"
                 className="w-full pl-9 pr-10 py-2.5 rounded-xl bg-slate-900 border border-white/15 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
               />
               <button
@@ -212,7 +163,7 @@ export function GuestAuthModal({ onAuthenticated }: GuestAuthModalProps) {
             }`}
           >
             {busy
-              ? 'Authenticating...'
+              ? 'Signing In...'
               : mode === 'register'
                 ? 'Register with Gmail & Play'
                 : 'Sign In with Gmail'}
@@ -231,7 +182,7 @@ export function GuestAuthModal({ onAuthenticated }: GuestAuthModalProps) {
         <div className="mt-3 pt-3 border-t border-white/10 flex items-start gap-2 text-[11px] text-slate-400 leading-snug">
           <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
           <span>
-            Secured by Firebase Authentication. Sign in with your Gmail to sync your coins, weapon skins, and progression across all devices.
+            Enter your Gmail and a password to save your coins, weapon skins, and progression. New players should use Register first.
           </span>
         </div>
       </div>
