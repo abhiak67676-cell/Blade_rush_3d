@@ -5,6 +5,7 @@ import {
   getInMemoryAuthToken,
   isBackendUnavailableError,
   isBackendUnavailableMode,
+  isOwnerIdentityClient,
   markBackendUnavailable,
   probeBackendHealth,
   readOfflineBans,
@@ -311,14 +312,16 @@ function revokeOfflineGrant(usernameKey: string): void {
 function saveOfflineBan(rawTarget: string, rawReason = ''): BanEntryDoc {
   const clean = rawTarget.trim();
   const reason = rawReason.trim().slice(0, 160);
-  const targetKey = normalizeUsernameKey(clean);
-  if (targetKey.length < 3 || targetKey.length > 32) {
-    throw new Error('Enter a valid guest username to ban.');
+  const directKey = normalizeUsernameKey(clean);
+  const prefixKey = clean.includes('@') ? normalizeUsernameKey(clean.split('@')[0] || '') : '';
+  const targetKey = prefixKey || directKey;
+  if (targetKey.length < 3 || targetKey.length > 64) {
+    throw new Error('Enter a valid guest username or email to ban.');
   }
   const activeUser = getActiveOfflineUsername() || OWNER_USERNAME;
   const callerKey = normalizeUsernameKey(activeUser);
-  const callerIsOwner = callerKey === OWNER_USERNAME_KEY;
-  if (targetKey === OWNER_USERNAME_KEY || targetKey === callerKey) {
+  const callerIsOwner = isOwnerIdentityClient(callerKey);
+  if (isOwnerIdentityClient(targetKey, clean) || targetKey === callerKey) {
     throw new Error('You cannot ban the Owner or yourself.');
   }
   const grants = readOfflineGrants();
@@ -334,6 +337,9 @@ function saveOfflineBan(rawTarget: string, rawReason = ''): BanEntryDoc {
     bannedBy: activeUser,
   };
   bans[targetKey] = entry;
+  if (directKey && directKey !== targetKey) {
+    bans[directKey] = entry;
+  }
   writeOfflineBans(bans);
   delete grants[targetKey];
   writeOfflineGrants(grants);
@@ -343,7 +349,11 @@ function saveOfflineBan(rawTarget: string, rawReason = ''): BanEntryDoc {
 function removeOfflineBan(banKey: string): void {
   const key = normalizeUsernameKey(banKey);
   const bans = readOfflineBans();
-  delete bans[key];
+  for (const [k, b] of Object.entries(bans)) {
+    if (k === key || b.banKey === key) {
+      delete bans[k];
+    }
+  }
   writeOfflineBans(bans);
 }
 
@@ -531,7 +541,13 @@ export async function listBans(): Promise<BanEntryDoc[]> {
     const res = await withTransientRetry(() =>
       apiFetch<{ bans: BanEntryDoc[] }>('/api/admin/bans')
     );
-    return res.bans || [];
+    const serverBans = res.bans || [];
+    const merged: Record<string, BanEntryDoc> = { ...readOfflineBans() };
+    for (const b of serverBans) {
+      merged[b.banKey] = b;
+    }
+    writeOfflineBans(merged);
+    return Object.values(merged);
   } catch (err) {
     if (!isBackendUnavailableError(err)) throw err;
     const alive = await probeBackendHealth();
@@ -558,6 +574,11 @@ export async function banTargetId(rawTarget: string, rawReason = ''): Promise<Ba
         body: JSON.stringify({ target: rawTarget.trim(), reason: rawReason.trim() }),
       })
     );
+    const bans = readOfflineBans();
+    bans[res.ban.banKey] = res.ban;
+    const rawKey = normalizeUsernameKey(rawTarget);
+    if (rawKey) bans[rawKey] = res.ban;
+    writeOfflineBans(bans);
     return { ...res.ban, accountExists: res.accountExists, offlineOnly: false };
   } catch (err) {
     if (!isBackendUnavailableError(err)) throw err;
@@ -585,6 +606,7 @@ export async function unbanByKey(banKey: string): Promise<void> {
         method: 'DELETE',
       })
     );
+    removeOfflineBan(banKey);
   } catch (err) {
     if (!isBackendUnavailableError(err)) throw err;
     const alive = await probeBackendHealth();
@@ -739,6 +761,27 @@ export async function createMultiplayerRoom(params: {
       method: 'POST',
       body: JSON.stringify(params),
     });
+    const rooms = readOfflineRooms();
+    rooms[res.room.roomCode] = {
+      room: res.room,
+      members: [
+        {
+          uid: res.room.hostUid,
+          roomCode: res.room.roomCode,
+          displayName: params.hostName,
+          status: 'approved',
+          characterName: params.characterName,
+          knifeLabel: params.knifeLabel,
+          x: 0,
+          y: 0,
+          z: 12,
+          yaw: 0,
+          health: 100,
+          kills: 0,
+        },
+      ],
+    };
+    writeOfflineRooms(rooms);
     return res.room;
   } catch (err) {
     if (!isBackendUnavailableError(err)) throw err;
@@ -876,30 +919,30 @@ export async function pushMyPresence(
 }
 
 export async function leaveRoom(roomCode: string): Promise<void> {
+  const code = roomCode.toUpperCase();
+  const rooms = readOfflineRooms();
+  delete rooms[code];
+  writeOfflineRooms(rooms);
   try {
     await apiFetch<{ ok: boolean }>(`/api/rooms/${encodeURIComponent(roomCode)}/leave`, {
       method: 'POST',
     });
   } catch (err) {
     if (!isBackendUnavailableError(err)) throw err;
-    const code = roomCode.toUpperCase();
-    const rooms = readOfflineRooms();
-    delete rooms[code];
-    writeOfflineRooms(rooms);
   }
 }
 
 export async function closeRoom(roomCode: string): Promise<void> {
+  const code = roomCode.toUpperCase();
+  const rooms = readOfflineRooms();
+  delete rooms[code];
+  writeOfflineRooms(rooms);
   try {
     await apiFetch<{ ok: boolean }>(`/api/rooms/${encodeURIComponent(roomCode)}/close`, {
       method: 'POST',
     });
   } catch (err) {
     if (!isBackendUnavailableError(err)) throw err;
-    const code = roomCode.toUpperCase();
-    const rooms = readOfflineRooms();
-    delete rooms[code];
-    writeOfflineRooms(rooms);
   }
 }
 
@@ -1139,6 +1182,8 @@ export class PlayerTrackingRealtimeClient {
   private subscribed = false;
   private watchedTargetKey: string | null = null;
   private isConnected = false;
+  private hasEverConnected = false;
+  private consecutiveFailures = 0;
 
   constructor(handlers: PlayerTrackingHandlers) {
     this.handlers = handlers;
@@ -1150,6 +1195,9 @@ export class PlayerTrackingRealtimeClient {
 
   public connect(): void {
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    if (!this.hasEverConnected && this.consecutiveFailures >= 2) {
       return;
     }
     this.closedManually = false;
@@ -1179,6 +1227,8 @@ export class PlayerTrackingRealtimeClient {
           ws.close();
           return;
         }
+        this.hasEverConnected = true;
+        this.consecutiveFailures = 0;
         this.isConnected = true;
         this.handlers.onConnectionChange?.(true);
         if (this.subscribed) {
@@ -1216,6 +1266,7 @@ export class PlayerTrackingRealtimeClient {
       ws.onclose = () => {
         this.isConnected = false;
         this.ws = null;
+        this.consecutiveFailures += 1;
         this.handlers.onConnectionChange?.(false);
         this.handlers.onWatchState?.(false);
         if (!this.closedManually && !isBackendUnavailableMode()) {
@@ -1229,6 +1280,7 @@ export class PlayerTrackingRealtimeClient {
       };
     } catch {
       this.isConnected = false;
+      this.consecutiveFailures += 1;
       this.handlers.onConnectionChange?.(false);
       this.scheduleReconnect();
     }
@@ -1263,6 +1315,7 @@ export class PlayerTrackingRealtimeClient {
   private scheduleReconnect(): void {
     this.clearReconnect();
     if (typeof window === 'undefined') return;
+    if (!this.hasEverConnected && this.consecutiveFailures >= 2) return;
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
       this.connect();

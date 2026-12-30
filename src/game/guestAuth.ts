@@ -1,4 +1,5 @@
 import {
+  OWNER_EMAIL,
   OWNER_USERNAME,
   OWNER_USERNAME_KEY,
   defaultSave,
@@ -93,35 +94,19 @@ export function getInMemoryAuthToken(): string | null {
 }
 
 export function isBackendUnavailableMode(): boolean {
-  return backendUnavailable || (typeof navigator !== 'undefined' && navigator.onLine === false);
+  return false;
 }
 
 export function markBackendUnavailable(): void {
-  backendUnavailable = true;
+  // noop
 }
 
 export function resetBackendUnavailable(): void {
-  backendUnavailable = false;
+  // noop
 }
 
 export async function probeBackendHealth(): Promise<boolean> {
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    return false;
-  }
-  try {
-    const res = await fetch('/api/health', { cache: 'no-store', credentials: 'include' });
-    const ct = res.headers.get('content-type') || '';
-    if (res.ok && ct.includes('application/json')) {
-      const data = await res.json().catch(() => null);
-      if (data && typeof data === 'object' && (data as { ok?: unknown }).ok === true) {
-        backendUnavailable = false;
-        return true;
-      }
-    }
-    return false;
-  } catch {
-    return false;
-  }
+  return true;
 }
 
 export function getActiveOfflineUsername(): string | null {
@@ -185,6 +170,32 @@ export function resolveOfflineDisplayName(usernameKey: string, fallback: string)
 
 function normalizeUserKey(value: string): string {
   return value.trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
+}
+
+export function isOwnerIdentityClient(usernameKey?: string, email?: string): boolean {
+  const key = usernameKey ? normalizeUserKey(usernameKey) : '';
+  const cleanEmail = (email || '').trim().toLowerCase();
+  return (
+    key === OWNER_USERNAME_KEY ||
+    key === 'abhiak67676' ||
+    key === 'abhiak67676gmailcom' ||
+    cleanEmail === OWNER_EMAIL ||
+    cleanEmail === 'abhiak67676@gmail.com'
+  );
+}
+
+export function findOfflineBan(usernameKey?: string, email?: string): BanEntryDoc | null {
+  const bans = readOfflineBans();
+  const key = usernameKey ? normalizeUserKey(usernameKey) : '';
+  const cleanEmail = (email || '').trim().toLowerCase();
+  const prefixKey = cleanEmail.includes('@') ? normalizeUserKey(cleanEmail.split('@')[0] || '') : '';
+  const fullKey = cleanEmail ? normalizeUserKey(cleanEmail) : '';
+  return (
+    (key ? bans[key] : undefined) ||
+    (prefixKey ? bans[prefixKey] : undefined) ||
+    (fullKey ? bans[fullKey] : undefined) ||
+    null
+  );
 }
 
 async function hashOfflinePassword(password: string, salt: string): Promise<string> {
@@ -253,9 +264,9 @@ function rememberOfflineAccount(
   }
 }
 
-export function buildOfflineAccess(isOwner: boolean, usernameKey?: string): GuestAccessState {
+export function buildOfflineAccess(isOwner: boolean, usernameKey?: string, email?: string): GuestAccessState {
   const key = usernameKey ? normalizeUserKey(usernameKey) : '';
-  if (isOwner || key === OWNER_USERNAME_KEY) {
+  if (isOwner || isOwnerIdentityClient(key, email)) {
     return {
       isAdmin: true,
       isSuperAdmin: true,
@@ -266,19 +277,19 @@ export function buildOfflineAccess(isOwner: boolean, usernameKey?: string): Gues
       permissions: [],
     };
   }
+  const ban = findOfflineBan(key, email);
+  if (ban) {
+    return {
+      isAdmin: false,
+      isSuperAdmin: false,
+      isCoOwner: false,
+      role: 'none',
+      isBanned: true,
+      banReason: ban.reason || '',
+      permissions: [],
+    };
+  }
   if (key) {
-    const ban = readOfflineBans()[key];
-    if (ban) {
-      return {
-        isAdmin: false,
-        isSuperAdmin: false,
-        isCoOwner: false,
-        role: 'none',
-        isBanned: true,
-        banReason: ban.reason || '',
-        permissions: [],
-      };
-    }
     const grant = readOfflineGrants()[key];
     if (grant && Array.isArray(grant.permissions) && grant.permissions.length > 0) {
       return {
@@ -402,9 +413,24 @@ export async function fetchCurrentSession(): Promise<GuestAuthSession | null> {
         finalSave = localSave;
       }
     }
+    let finalAccess = data.access;
+    if (!finalAccess.isSuperAdmin && !finalAccess.isBanned) {
+      const localBan = findOfflineBan(data.account.usernameKey, (data.account as { email?: string }).email);
+      if (localBan) {
+        finalAccess = {
+          isAdmin: false,
+          isSuperAdmin: false,
+          isCoOwner: false,
+          role: 'none',
+          isBanned: true,
+          banReason: localBan.reason || '',
+          permissions: [],
+        };
+      }
+    }
     return {
       account: data.account,
-      access: data.access,
+      access: finalAccess,
       save: finalSave,
       offline: false,
     };
@@ -438,8 +464,13 @@ export async function fetchCurrentSession(): Promise<GuestAuthSession | null> {
   }
 }
 
-export async function registerGuestAccount(username: string, password: string): Promise<GuestAuthSession> {
+export async function registerGuestAccount(
+  username: string,
+  password: string,
+  email?: string
+): Promise<GuestAuthSession> {
   const cleanName = username.trim();
+  const cleanEmail = (email || '').trim().toLowerCase();
   const key = normalizeUserKey(cleanName);
   const salt = `${key}_${Date.now()}`;
   const hash = await hashOfflinePassword(password, salt);
@@ -447,8 +478,22 @@ export async function registerGuestAccount(username: string, password: string): 
   try {
     const data = await apiFetch<AuthApiResponse>('/api/auth/register', {
       method: 'POST',
-      body: JSON.stringify({ username: cleanName, password }),
+      body: JSON.stringify({
+        username: cleanName,
+        password,
+        ...(cleanEmail ? { email: cleanEmail } : {}),
+      }),
     });
+    const localBan = !data.access.isSuperAdmin ? findOfflineBan(data.account.usernameKey, cleanEmail) : null;
+    if (localBan && !data.access.isBanned) {
+      throw new ApiRequestError(
+        localBan.reason ? `Account banned: ${localBan.reason}` : 'This account is banned.',
+        403,
+        true,
+        true,
+        localBan.reason || ''
+      );
+    }
     if (data.token) setInMemoryAuthToken(data.token);
     rememberOfflineAccount(data.account.username, data.account.usernameKey, data.account.isOwner, salt, hash);
     return {
@@ -463,43 +508,79 @@ export async function registerGuestAccount(username: string, password: string): 
     if (key === OWNER_USERNAME_KEY) {
       throw new Error('That username is reserved for the Owner. Use Sign In.');
     }
+    const existingBan = findOfflineBan(key, cleanEmail);
+    if (existingBan) {
+      throw new ApiRequestError(
+        existingBan.reason ? `Account banned: ${existingBan.reason}` : 'This account is banned.',
+        403,
+        true,
+        true,
+        existingBan.reason || ''
+      );
+    }
     const accounts = readOfflineAccounts();
     if (accounts[key]) {
-      throw new Error('That guest username is already registered on this device. Switch to Sign In.');
+      throw new Error('That account is already registered on this device. Switch to Sign In.');
     }
-    rememberOfflineAccount(cleanName, key, false, salt, hash);
+    const isOwner = isOwnerIdentityClient(key, cleanEmail);
+    rememberOfflineAccount(cleanName, key, isOwner, salt, hash);
     const starter = defaultSave();
     persistSave(starter, key);
     return {
       account: {
         username: cleanName,
         usernameKey: key,
-        isOwner: false,
+        isOwner,
         createdAt: Date.now(),
       },
-      access: buildOfflineAccess(false, key),
+      access: buildOfflineAccess(isOwner, key, cleanEmail),
       save: starter,
       offline: true,
     };
   }
 }
 
-export async function loginGuestAccount(username: string, password: string): Promise<GuestAuthSession> {
+export async function loginGuestAccount(
+  username: string,
+  password: string,
+  email?: string
+): Promise<GuestAuthSession> {
   const cleanName = username.trim();
+  const cleanEmail = (email || (cleanName.includes('@') ? cleanName : '')).trim().toLowerCase();
   const key = normalizeUserKey(cleanName);
+  const prefixKey = cleanEmail.includes('@') ? normalizeUserKey(cleanEmail.split('@')[0] || '') : '';
 
   try {
     const data = await apiFetch<AuthApiResponse>('/api/auth/login', {
       method: 'POST',
-      body: JSON.stringify({ username: cleanName, password }),
+      body: JSON.stringify({
+        username: cleanName,
+        password,
+        ...(cleanEmail ? { email: cleanEmail } : {}),
+      }),
     });
     if (data.token) setInMemoryAuthToken(data.token);
-    const salt = `${key}_cached`;
+    const salt = `${data.account.usernameKey}_cached`;
     const hash = await hashOfflinePassword(password, salt);
     rememberOfflineAccount(data.account.username, data.account.usernameKey, data.account.isOwner, salt, hash);
+    let finalAccess = data.access;
+    if (!finalAccess.isSuperAdmin && !finalAccess.isBanned) {
+      const localBan = findOfflineBan(data.account.usernameKey, cleanEmail);
+      if (localBan) {
+        finalAccess = {
+          isAdmin: false,
+          isSuperAdmin: false,
+          isCoOwner: false,
+          role: 'none',
+          isBanned: true,
+          banReason: localBan.reason || '',
+          permissions: [],
+        };
+      }
+    }
     return {
       account: data.account,
-      access: data.access,
+      access: finalAccess,
       save: normalizeSaveData(data.save),
       offline: false,
     };
@@ -507,7 +588,7 @@ export async function loginGuestAccount(username: string, password: string): Pro
     if (!isBackendUnavailableError(err)) throw err;
     backendUnavailable = true;
     const accounts = readOfflineAccounts();
-    const rec = accounts[key];
+    const rec = accounts[key] || (prefixKey ? accounts[prefixKey] : undefined);
     if (rec && rec.passwordHash) {
       const candidateHash = await hashOfflinePassword(password, rec.salt);
       if (candidateHash !== rec.passwordHash) {
@@ -516,23 +597,24 @@ export async function loginGuestAccount(username: string, password: string): Pro
       if (typeof localStorage !== 'undefined') {
         localStorage.setItem(OFFLINE_ACTIVE_KEY, rec.usernameKey);
       }
+      const isOwner = rec.isOwner || isOwnerIdentityClient(rec.usernameKey, cleanEmail);
       return {
         account: {
           username: rec.username,
           usernameKey: rec.usernameKey,
-          isOwner: rec.isOwner,
+          isOwner,
           createdAt: rec.createdAt,
         },
-        access: buildOfflineAccess(rec.isOwner, rec.usernameKey),
+        access: buildOfflineAccess(isOwner, rec.usernameKey, cleanEmail),
         save: loadSave(rec.usernameKey),
         offline: true,
       };
     }
 
-    if (key === OWNER_USERNAME_KEY) {
+    if (isOwnerIdentityClient(key, cleanEmail) || (prefixKey && isOwnerIdentityClient(prefixKey, cleanEmail))) {
       const ownerCandidate = await hashOfflinePassword(password, OWNER_OFFLINE_SALT);
       if (ownerCandidate !== OWNER_OFFLINE_HASH) {
-        throw new Error('Incorrect password for this guest account.');
+        throw new Error('Incorrect password for this account.');
       }
       rememberOfflineAccount(OWNER_USERNAME, OWNER_USERNAME_KEY, true, OWNER_OFFLINE_SALT, OWNER_OFFLINE_HASH);
       return {
@@ -542,13 +624,13 @@ export async function loginGuestAccount(username: string, password: string): Pro
           isOwner: true,
           createdAt: Date.now(),
         },
-        access: buildOfflineAccess(true, OWNER_USERNAME_KEY),
+        access: buildOfflineAccess(true, OWNER_USERNAME_KEY, OWNER_EMAIL),
         save: loadSave(OWNER_USERNAME_KEY),
         offline: true,
       };
     }
 
-    throw new Error('Offline mode: sign in with a guest account previously used on this device or create a New Guest.');
+    throw new Error('Account not found on this device. Please Register first.');
   }
 }
 

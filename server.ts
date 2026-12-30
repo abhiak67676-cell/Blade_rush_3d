@@ -311,7 +311,12 @@ const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const PRIVATE_ROOM_COST = 10_000;
 const WORLDWIDE_ROOM_COST = 500_000;
 
-const DATA_DIR = path.resolve(process.cwd(), '.data');
+const IS_SERVERLESS = Boolean(
+  process.env.VERCEL || process.env.NOW_REGION || process.env.AWS_LAMBDA_FUNCTION_NAME
+);
+const DATA_DIR = IS_SERVERLESS
+  ? path.join('/tmp', 'blade-arena-data')
+  : path.resolve(process.cwd(), '.data');
 const STORE_PATH = path.join(DATA_DIR, 'arena-store.json');
 
 function normalizeKey(value: string): string {
@@ -372,7 +377,11 @@ function defaultPermsForRole(role: AdminRole): AdminCommand[] {
 }
 
 function loadStore(): ArenaStore {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  } catch {
+    // Ignore mkdir error on read-only environments
+  }
   let parsed: Partial<ArenaStore> | null = null;
   if (fs.existsSync(STORE_PATH)) {
     try {
@@ -436,24 +445,19 @@ function loadStore(): ArenaStore {
   delete store.antiCheat[OWNER_KEY];
 
   const abhiKey = 'abhiak67676gmailcom';
-  if (!store.accounts[abhiKey]) {
-    store.accounts[abhiKey] = {
-      username: 'abhiak67676',
-      usernameKey: abhiKey,
-      email: OWNER_EMAIL,
-      salt: OWNER_BOOTSTRAP_SALT,
-      passwordHash: OWNER_BOOTSTRAP_HASH,
-      saveData: defaultSave(),
-      createdAt: now,
-      updatedAt: now,
-    };
-  } else {
+  if (store.accounts[abhiKey]) {
     store.accounts[abhiKey].email = OWNER_EMAIL;
     store.accounts[abhiKey].saveData = normalizeSaveData(store.accounts[abhiKey].saveData);
+    delete store.bans[abhiKey];
+    delete store.grants[abhiKey];
+    delete store.antiCheat[abhiKey];
   }
-  delete store.bans[abhiKey];
-  delete store.grants[abhiKey];
-  delete store.antiCheat[abhiKey];
+  if (store.accounts['abhiak67676']) {
+    store.accounts['abhiak67676'].email = OWNER_EMAIL;
+    delete store.bans['abhiak67676'];
+    delete store.grants['abhiak67676'];
+    delete store.antiCheat['abhiak67676'];
+  }
 
   // Seed or preserve configured staff accounts (Co-Owner & Admin)
   for (const staff of BOOTSTRAP_STAFF) {
@@ -556,6 +560,10 @@ function flushStoreSync(): void {
 }
 
 function schedulePersist(): void {
+  if (IS_SERVERLESS) {
+    flushStoreSync();
+    return;
+  }
   if (persistTimer) return;
   persistTimer = setTimeout(() => {
     persistTimer = null;
@@ -690,12 +698,20 @@ function hasEarnedDivineTester(save: SaveData): boolean {
 
 const TESTER_COMMANDS: AdminCommand[] = ['coins', 'crates', 'repair'];
 
+function isOwnerIdentity(usernameKey: string, email?: string): boolean {
+  const cleanEmail = (email || '').trim().toLowerCase();
+  return (
+    usernameKey === OWNER_KEY ||
+    usernameKey === 'abhiak67676' ||
+    usernameKey === 'abhiak67676gmailcom' ||
+    cleanEmail === OWNER_EMAIL ||
+    cleanEmail === 'abhiak67676@gmail.com'
+  );
+}
+
 function computeAccess(usernameKey: string): AccessPayload {
   const acc = store.accounts[usernameKey];
-  const isOwner =
-    usernameKey === OWNER_KEY ||
-    usernameKey === 'abhiak67676gmailcom' ||
-    acc?.email?.toLowerCase() === 'abhiak67676@gmail.com';
+  const isOwner = isOwnerIdentity(usernameKey, acc?.email);
 
   if (isOwner) {
     return {
@@ -708,7 +724,12 @@ function computeAccess(usernameKey: string): AccessPayload {
       permissions: [...ALL_ADMIN_COMMANDS],
     };
   }
-  const ban = store.bans[usernameKey];
+  const emailPrefixKey = acc?.email ? normalizeKey(acc.email.split('@')[0] || '') : '';
+  const emailFullKey = acc?.email ? normalizeKey(acc.email) : '';
+  const ban =
+    store.bans[usernameKey] ||
+    (emailPrefixKey ? store.bans[emailPrefixKey] : undefined) ||
+    (emailFullKey ? store.bans[emailFullKey] : undefined);
   if (ban) {
     return {
       isAdmin: false,
@@ -760,14 +781,11 @@ function computeAccess(usernameKey: string): AccessPayload {
 }
 
 function publicAccount(acc: StoredAccount) {
-  const isOwner =
-    acc.usernameKey === OWNER_KEY ||
-    acc.usernameKey === 'abhiak67676gmailcom' ||
-    acc.email?.toLowerCase() === 'abhiak67676@gmail.com';
+  const isOwner = isOwnerIdentity(acc.usernameKey, acc.email);
   return {
     username: acc.username,
     usernameKey: acc.usernameKey,
-    ...(isOwner ? { email: acc.email || OWNER_EMAIL } : {}),
+    ...(isOwner || acc.email ? { email: acc.email || OWNER_EMAIL } : {}),
     isOwner,
     createdAt: acc.createdAt,
   };
@@ -863,9 +881,472 @@ function sanitizeRoomView(room: StoredRoom) {
   };
 }
 
-async function startServer() {
+export interface ServerRealtimeHooks {
+  disconnectBannedUser: (usernameKey: string) => void;
+  notifyUserAccessChanged: (usernameKey: string) => void;
+  broadcastTrackRosterToWatchers: () => void;
+  sendToUser: (usernameKey: string, type: string, payload: unknown) => void;
+  broadcastAllUsers: (type: string, payload: unknown) => void;
+  notifyRoomKick: (roomCode: string, targetUid: string, byName: string) => void;
+  isAccountOnline: (usernameKey: string) => boolean;
+  hasTrackSocket: (usernameKey: string) => boolean;
+}
+
+function ingestPlayerTelemetry(
+  account: StoredAccount,
+  access: AccessPayload,
+  body: Record<string, unknown>,
+  streamingVision = false
+): { entry: LivePlayerTelemetry; strikes: number; banned: boolean } {
+  const now = Date.now();
+  const clampNum = (v: unknown, min: number, max: number, fallback: number) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
+  };
+
+  const mode = String(body?.mode || 'lobby').trim().slice(0, 24) || 'lobby';
+  const rawStatus = String(body?.status || '').trim();
+  const status: LivePlayerTelemetry['status'] =
+    rawStatus === 'playing' || rawStatus === 'paused' || rawStatus === 'lobby'
+      ? rawStatus
+      : mode === 'lobby'
+        ? 'lobby'
+        : 'playing';
+  const roomCode = String(body?.roomCode || '').trim().toUpperCase().slice(0, 16);
+  const wave = Math.round(clampNum(body?.wave, 0, 1_000_000, 0));
+  const rawHealth = Number(body?.health);
+  const health = Math.round(clampNum(body?.health, 0, 1000, 100));
+  const armorHp = Math.round(clampNum(body?.armorHp, 0, 50_000_000, 0));
+  const armorMax = Math.round(clampNum(body?.armorMax, 0, 50_000_000, 0));
+  const x = Number(clampNum(body?.x, -260, 260, 0).toFixed(2));
+  const y = Number(clampNum(body?.y, -20, 120, 0).toFixed(2));
+  const z = Number(clampNum(body?.z, -350, 260, 12).toFixed(2));
+  const yaw = Number(clampNum(body?.yaw, -999, 999, 0).toFixed(2));
+  const pitch = Number(clampNum(body?.pitch, -1.6, 1.6, 0).toFixed(2));
+  const kills = Math.round(clampNum(body?.kills, 0, 10_000_000, 0));
+  const equippedKnife = String(body?.equippedKnife || 'Steel Dagger').slice(0, 60);
+  const equippedAbility = String(body?.equippedAbility || 'None').slice(0, 40);
+  const abilityEvoName = String(body?.abilityEvoName || 'None').slice(0, 60);
+
+  const rawFrame = typeof body?.frameDataUrl === 'string' ? body.frameDataUrl : '';
+  const validFrame =
+    rawFrame.length > 0 &&
+    rawFrame.length <= 120_000 &&
+    /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(rawFrame)
+      ? rawFrame
+      : '';
+
+  const prevLive = livePlayers.get(account.usernameKey);
+  if (!access.isSuperAdmin) {
+    if (Number.isFinite(rawHealth) && (rawHealth > 105 || rawHealth < -5)) {
+      recordAntiCheatStrike(account, `God-mode / invalid HP detected (${Math.round(rawHealth)} HP)`, 'critical');
+    }
+    if (Array.isArray(body?.tamperFlags)) {
+      for (const flag of body.tamperFlags.slice(0, 3)) {
+        const cleanFlag = String(flag || '').trim().slice(0, 48);
+        if (cleanFlag) {
+          recordAntiCheatStrike(
+            account,
+            `Client integrity violation: ${cleanFlag}`,
+            cleanFlag === 'memory_tamper' || cleanFlag === 'hp_tamper' ? 'critical' : 'warn'
+          );
+        }
+      }
+    }
+    if (prevLive && prevLive.mode === mode && mode !== 'lobby' && prevLive.roomCode === roomCode) {
+      const dtSec = Math.max(0.2, (now - prevLive.updatedAt) / 1000);
+      const duelWarp =
+        (prevLive.z > -140 && z < -160) ||
+        (prevLive.z < -160 && z > -140);
+      const pvpRespawn = mode === 'pvp' && health >= 95 && prevLive.health < 50;
+      if (!duelWarp && !pvpRespawn) {
+        const dist = Math.hypot(x - prevLive.x, z - prevLive.z);
+        if (dist > Math.max(52, dtSec * 52)) {
+          recordAntiCheatStrike(
+            account,
+            `Extreme teleport / speed anomaly (${dist.toFixed(1)}m in ${dtSec.toFixed(1)}s)`,
+            'warn'
+          );
+        }
+      }
+    }
+  }
+
+  const ac = store.antiCheat[account.usernameKey];
+  const saved = normalizeSaveData(account.saveData);
+  const resolvedRole: LivePlayerTelemetry['role'] = access.isSuperAdmin
+    ? 'owner'
+    : access.role !== 'none'
+      ? access.role
+      : saved.platinumEmperor
+        ? 'emperor'
+        : 'player';
+
+  const entry: LivePlayerTelemetry = {
+    usernameKey: account.usernameKey,
+    username: account.username,
+    role: resolvedRole,
+    mode,
+    status,
+    roomCode,
+    wave,
+    health,
+    armorHp,
+    armorMax,
+    coins: saved.coins,
+    skillLevel: saved.skillLevel,
+    equippedKnife,
+    equippedAbility,
+    abilityEvoName,
+    x,
+    y,
+    z,
+    yaw,
+    pitch,
+    kills,
+    platinumEmperor: saved.platinumEmperor,
+    frameDataUrl: validFrame || prevLive?.frameDataUrl || '',
+    streamingVision: streamingVision || Boolean(prevLive?.streamingVision && now - prevLive.updatedAt < 4000),
+    strikes: ac?.strikes ?? 0,
+    lastFlag: ac?.lastReason ?? '',
+    updatedAt: now,
+  };
+  livePlayers.set(account.usernameKey, entry);
+
+  return {
+    entry,
+    strikes: ac?.strikes ?? 0,
+    banned: Boolean(store.bans[account.usernameKey]),
+  };
+}
+
+function ensureLivePlayerEntry(
+  account: StoredAccount,
+  access: AccessPayload,
+  overrides?: Partial<Pick<LivePlayerTelemetry, 'mode' | 'status' | 'roomCode' | 'x' | 'y' | 'z' | 'yaw' | 'health' | 'kills'>>
+): LivePlayerTelemetry {
+  const now = Date.now();
+  const prev = livePlayers.get(account.usernameKey);
+  const saved = normalizeSaveData(account.saveData);
+  const resolvedRole: LivePlayerTelemetry['role'] = access.isSuperAdmin
+    ? 'owner'
+    : access.role !== 'none'
+      ? access.role
+      : saved.platinumEmperor
+        ? 'emperor'
+        : 'player';
+  const entry: LivePlayerTelemetry = {
+    usernameKey: account.usernameKey,
+    username: account.username,
+    role: resolvedRole,
+    mode: overrides?.mode ?? prev?.mode ?? 'lobby',
+    status: overrides?.status ?? prev?.status ?? ((overrides?.mode ?? prev?.mode ?? 'lobby') === 'lobby' ? 'lobby' : 'playing'),
+    roomCode: overrides?.roomCode ?? prev?.roomCode ?? '',
+    wave: prev?.wave ?? 0,
+    health: overrides?.health ?? prev?.health ?? 100,
+    armorHp: prev?.armorHp ?? saved.armorHp,
+    armorMax: prev?.armorMax ?? 100,
+    coins: saved.coins,
+    skillLevel: saved.skillLevel,
+    equippedKnife: prev?.equippedKnife ?? 'Steel Dagger',
+    equippedAbility: prev?.equippedAbility ?? (saved.equippedAbility || 'None'),
+    abilityEvoName: prev?.abilityEvoName ?? (saved.equippedAbility || 'None'),
+    x: overrides?.x ?? prev?.x ?? 0,
+    y: overrides?.y ?? prev?.y ?? 0,
+    z: overrides?.z ?? prev?.z ?? 12,
+    yaw: overrides?.yaw ?? prev?.yaw ?? 0,
+    pitch: prev?.pitch ?? 0,
+    kills: overrides?.kills ?? prev?.kills ?? 0,
+    platinumEmperor: saved.platinumEmperor,
+    frameDataUrl: prev?.frameDataUrl ?? '',
+    streamingVision: prev?.streamingVision ?? false,
+    strikes: store.antiCheat[account.usernameKey]?.strikes ?? prev?.strikes ?? 0,
+    lastFlag: store.antiCheat[account.usernameKey]?.lastReason ?? prev?.lastFlag ?? '',
+    updatedAt: now,
+  };
+  livePlayers.set(account.usernameKey, entry);
+  return entry;
+}
+
+const VALID_BADGE_IDS = new Set<string>(BADGE_DEFS.map((b) => b.id));
+const VALID_TITLE_IDS = new Set<string>(TITLE_DEFS.map((t) => t.id));
+const VALID_ABILITY_IDS = new Set<string>(Object.keys(ABILITIES));
+const MAX_TURRET_SKIN_ID = TURRET_SKINS.length - 1;
+
+function makeDmKey(a: string, b: string): string {
+  return a < b ? `${a}__${b}` : `${b}__${a}`;
+}
+
+function areFriends(a: string, b: string): boolean {
+  const list = store.friends[a];
+  return Array.isArray(list) && list.includes(b);
+}
+
+function addFriendLink(a: string, b: string): void {
+  if (!a || !b || a === b) return;
+  if (!Array.isArray(store.friends[a])) store.friends[a] = [];
+  if (!Array.isArray(store.friends[b])) store.friends[b] = [];
+  if (!store.friends[a].includes(b)) store.friends[a].push(b);
+  if (!store.friends[b].includes(a)) store.friends[b].push(a);
+}
+
+function removeFriendLink(a: string, b: string): void {
+  if (Array.isArray(store.friends[a])) {
+    store.friends[a] = store.friends[a].filter((k) => k !== b);
+  }
+  if (Array.isArray(store.friends[b])) {
+    store.friends[b] = store.friends[b].filter((k) => k !== a);
+  }
+}
+
+function roleBadgeFor(usernameKey: string): AdminRole | 'owner' | 'player' {
+  const acc = computeAccess(usernameKey);
+  if (acc.isSuperAdmin) return 'owner';
+  if (acc.role !== 'none') return acc.role;
+  return 'player';
+}
+
+function sanitizeTradeBundle(raw: unknown): TradeBundle | null {
+  if (!raw || typeof raw !== 'object') {
+    return { coins: 0, badges: [], crates: [], knifeSkins: [], titles: [], skills: [], turretSkins: [] };
+  }
+  const obj = raw as Record<string, unknown>;
+  const rawCoins = obj.coins === undefined ? 0 : Number(obj.coins);
+  if (!Number.isFinite(rawCoins) || rawCoins < 0 || !Number.isInteger(rawCoins) || rawCoins > MAX_COINS) {
+    return null;
+  }
+  const badges: string[] = [];
+  if (Array.isArray(obj.badges)) {
+    for (const b of obj.badges.slice(0, 10)) {
+      if (typeof b === 'string' && VALID_BADGE_IDS.has(b) && !badges.includes(b)) badges.push(b);
+    }
+  }
+  const crates: number[] = [];
+  if (Array.isArray(obj.crates)) {
+    for (const c of obj.crates.slice(0, 20)) {
+      const n = Number(c);
+      if (Number.isInteger(n) && n >= 0 && n < CHEST_DEFS.length) crates.push(n);
+    }
+  }
+  const knifeSkins: TradeKnifeItem[] = [];
+  const seenKnife = new Set<string>();
+  if (Array.isArray(obj.knifeSkins)) {
+    for (const k of obj.knifeSkins.slice(0, 15)) {
+      if (!k || typeof k !== 'object') continue;
+      const ko = k as Record<string, unknown>;
+      const type = Number(ko.type);
+      const skin = Number(ko.skin);
+      if (
+        Number.isInteger(type) &&
+        type >= 0 &&
+        type < KNIFE_TYPES.length &&
+        Number.isInteger(skin) &&
+        skin >= 0 &&
+        skin < SKINS.length
+      ) {
+        const sig = `${type}:${skin}`;
+        if (!seenKnife.has(sig)) {
+          seenKnife.add(sig);
+          knifeSkins.push({ type, skin });
+        }
+      }
+    }
+  }
+  const titles: string[] = [];
+  if (Array.isArray(obj.titles)) {
+    for (const t of obj.titles.slice(0, 15)) {
+      if (typeof t === 'string' && VALID_TITLE_IDS.has(t) && !titles.includes(t)) titles.push(t);
+    }
+  }
+  const skills: string[] = [];
+  if (Array.isArray(obj.skills)) {
+    for (const s of obj.skills.slice(0, 10)) {
+      if (typeof s === 'string' && VALID_ABILITY_IDS.has(s) && !skills.includes(s)) skills.push(s);
+    }
+  }
+  const turretSkins: number[] = [];
+  if (Array.isArray(obj.turretSkins)) {
+    for (const ts of obj.turretSkins.slice(0, 10)) {
+      const n = Number(ts);
+      if (Number.isInteger(n) && n >= 1 && n <= MAX_TURRET_SKIN_ID && !turretSkins.includes(n)) {
+        turretSkins.push(n);
+      }
+    }
+  }
+  return { coins: rawCoins, badges, crates, knifeSkins, titles, skills, turretSkins };
+}
+
+function isBundleEmpty(b: TradeBundle): boolean {
+  return (
+    b.coins <= 0 &&
+    b.badges.length === 0 &&
+    b.crates.length === 0 &&
+    b.knifeSkins.length === 0 &&
+    b.titles.length === 0 &&
+    b.skills.length === 0 &&
+    b.turretSkins.length === 0
+  );
+}
+
+function verifyOwnsBundle(save: SaveData, bundle: TradeBundle, label: string): string | null {
+  if (bundle.coins > save.coins) {
+    return `${label} does not have enough coins (needs ${bundle.coins.toLocaleString()}, has ${save.coins.toLocaleString()}).`;
+  }
+  for (const badgeId of bundle.badges) {
+    const hasBadge =
+      save.ownedBadges.includes(badgeId as BadgeId) ||
+      (badgeId === 'platinum_emperor' && save.platinumEmperor);
+    if (!hasBadge) return `${label} no longer owns badge "${badgeId}".`;
+  }
+  if (bundle.crates.length > 0) {
+    const pool = [...save.crates];
+    for (const tier of bundle.crates) {
+      const idx = pool.indexOf(tier);
+      if (idx < 0) return `${label} does not have enough ${CHEST_DEFS[tier]?.name ?? 'crates'}.`;
+      pool.splice(idx, 1);
+    }
+  }
+  for (const k of bundle.knifeSkins) {
+    const found = save.inventory.some((e) => e.type === k.type && e.skin === k.skin);
+    if (!found) return `${label} no longer owns the selected knife skin.`;
+  }
+  for (const titleId of bundle.titles) {
+    if (!save.unlockedTitles.includes(titleId)) return `${label} no longer owns title "${titleId}".`;
+  }
+  for (const skillId of bundle.skills) {
+    if (!save.ownedAbilities.includes(skillId as AbilityId)) {
+      return `${label} no longer owns skill "${skillId}".`;
+    }
+  }
+  for (const ts of bundle.turretSkins) {
+    if (!save.turretSkins.includes(ts)) return `${label} no longer owns turret skin #${ts}.`;
+  }
+  return null;
+}
+
+function applyBundleTransfer(sender: SaveData, receiver: SaveData, bundle: TradeBundle): void {
+  if (bundle.coins > 0) {
+    sender.coins = Math.max(0, sender.coins - bundle.coins);
+    receiver.coins = Math.min(MAX_COINS, receiver.coins + bundle.coins);
+  }
+  for (const badgeId of bundle.badges) {
+    const id = badgeId as BadgeId;
+    sender.ownedBadges = sender.ownedBadges.filter((b) => b !== id);
+    if (id === 'platinum_emperor') sender.platinumEmperor = false;
+    if (!receiver.ownedBadges.includes(id)) receiver.ownedBadges.push(id);
+    if (id === 'platinum_emperor') receiver.platinumEmperor = true;
+  }
+  for (const tier of bundle.crates) {
+    const idx = sender.crates.indexOf(tier);
+    if (idx >= 0) {
+      sender.crates.splice(idx, 1);
+      receiver.crates.push(tier);
+    }
+  }
+  for (const k of bundle.knifeSkins) {
+    const idx = sender.inventory.findIndex((e) => e.type === k.type && e.skin === k.skin);
+    if (idx >= 0) {
+      const [moved] = sender.inventory.splice(idx, 1);
+      if (sender.inventory.length === 0) {
+        sender.inventory.push({ type: 0, skin: 0 });
+      }
+      if (sender.equippedKnife.type === moved.type && sender.equippedKnife.skin === moved.skin) {
+        sender.equippedKnife = { ...sender.inventory[0] };
+      }
+      if (!receiver.inventory.some((e) => e.type === moved.type && e.skin === moved.skin)) {
+        receiver.inventory.push(moved);
+      }
+    }
+  }
+  for (const titleId of bundle.titles) {
+    sender.unlockedTitles = sender.unlockedTitles.filter((t) => t !== titleId);
+    if (sender.equippedTitle === titleId) sender.equippedTitle = '';
+    if (!receiver.unlockedTitles.includes(titleId)) receiver.unlockedTitles.push(titleId);
+  }
+  for (const skillId of bundle.skills) {
+    const id = skillId as AbilityId;
+    const movedUses = Math.max(1, Number(sender.abilityUses[id] ?? 1));
+    sender.ownedAbilities = sender.ownedAbilities.filter((s) => s !== id);
+    delete sender.abilityUses[id];
+    if (sender.equippedAbility === id) {
+      sender.equippedAbility = sender.ownedAbilities[0] ?? '';
+    }
+    if (!receiver.ownedAbilities.includes(id)) receiver.ownedAbilities.push(id);
+    receiver.abilityUses[id] = Math.min(999, Number(receiver.abilityUses[id] ?? 0) + movedUses);
+  }
+  for (const ts of bundle.turretSkins) {
+    for (let i = 0; i < sender.turretSkins.length; i++) {
+      if (sender.turretSkins[i] === ts) sender.turretSkins[i] = 0;
+    }
+    const emptySlot = receiver.turretSkins.findIndex((s) => s === 0);
+    const targetSlot = emptySlot >= 0 ? emptySlot : 0;
+    receiver.turretSkins[targetSlot] = ts;
+  }
+}
+
+function serializeTrackedPlayersWithHooks(hasTrackSocket: (key: string) => boolean): {
+  players: LivePlayerTelemetry[];
+  antiCheatRecords: AntiCheatRecord[];
+} {
+  const now = Date.now();
+  const players: LivePlayerTelemetry[] = [];
+  for (const [key, entry] of livePlayers.entries()) {
+    const hasOpenSocket = hasTrackSocket(key);
+    if (!hasOpenSocket && now - entry.updatedAt > 45_000) {
+      livePlayers.delete(key);
+      continue;
+    }
+    const acc = store.accounts[key];
+    const ac = store.antiCheat[key];
+    const saved = acc ? normalizeSaveData(acc.saveData) : null;
+    const access = computeAccess(key);
+    const resolvedRole: LivePlayerTelemetry['role'] = access.isSuperAdmin
+      ? 'owner'
+      : access.role !== 'none'
+        ? access.role
+        : saved?.platinumEmperor || entry.platinumEmperor
+          ? 'emperor'
+          : 'player';
+    players.push({
+      ...entry,
+      role: resolvedRole,
+      coins: saved ? saved.coins : entry.coins,
+      skillLevel: saved ? saved.skillLevel : entry.skillLevel,
+      platinumEmperor: saved ? saved.platinumEmperor : entry.platinumEmperor,
+      strikes: ac?.strikes ?? entry.strikes,
+      lastFlag: ac?.lastReason ?? entry.lastFlag,
+    });
+  }
+  players.sort((a, b) => (a.usernameKey === OWNER_KEY ? -1 : b.usernameKey === OWNER_KEY ? 1 : b.updatedAt - a.updatedAt));
+  const antiCheatRecords = Object.values(store.antiCheat)
+    .sort((a, b) => b.lastDetectedAt - a.lastDetectedAt)
+    .slice(0, 50);
+  return { players, antiCheatRecords };
+}
+
+export function createApiApp(hooksOverride?: Partial<ServerRealtimeHooks>): express.Express {
+  const hooks: ServerRealtimeHooks = {
+    disconnectBannedUser: () => {},
+    notifyUserAccessChanged: () => {},
+    broadcastTrackRosterToWatchers: () => {},
+    sendToUser: () => {},
+    broadcastAllUsers: () => {},
+    notifyRoomKick: () => {},
+    isAccountOnline: (key) => livePlayers.has(key),
+    hasTrackSocket: () => false,
+    ...hooksOverride,
+  };
+
   const app = express();
   app.set('trust proxy', 1);
+  // Preserve pre-parsed req.body in serverless environments (Vercel)
+  app.use((req, _res, next) => {
+    const r = req as Request & { _body?: boolean };
+    if (r.body !== undefined && typeof r.body === 'object' && r.body !== null) {
+      r._body = true;
+    }
+    next();
+  });
   app.use(express.json({ limit: '512kb' }));
 
   // Lightweight CSRF check on cookie-authenticated mutations when Origin header is sent
@@ -904,7 +1385,14 @@ async function startServer() {
 
   // --- Guest Account Auth Routes ---
   app.post('/api/auth/register', (req, res) => {
-    const rawUser = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+    const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    let rawUser = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+    if (!rawUser && rawEmail.includes('@')) {
+      rawUser = rawEmail.split('@')[0].replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 24);
+    }
+    if (rawUser.length > 0 && rawUser.length < 3) {
+      rawUser = `${rawUser}_acc`.slice(0, 24);
+    }
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     if (!USERNAME_RE.test(rawUser)) {
       res.status(400).json({
@@ -921,9 +1409,23 @@ async function startServer() {
       res.status(403).json({ error: 'That username is reserved for the Owner. Use Sign In.' });
       return;
     }
+    const emailPrefixKey = rawEmail.includes('@') ? normalizeKey(rawEmail.split('@')[0] || '') : '';
+    const emailFullKey = rawEmail ? normalizeKey(rawEmail) : '';
+    const existingBan =
+      store.bans[key] ||
+      (emailPrefixKey ? store.bans[emailPrefixKey] : undefined) ||
+      (emailFullKey ? store.bans[emailFullKey] : undefined);
+    if (existingBan) {
+      res.status(403).json({
+        error: existingBan.reason ? `Account banned: ${existingBan.reason}` : 'This account is banned.',
+        banned: true,
+        banReason: existingBan.reason || '',
+      });
+      return;
+    }
     if (store.accounts[key]) {
       res.status(409).json({
-        error: 'Guest username already exists. Switch to Sign In or pick another name.',
+        error: 'Account already exists. Switch to Sign In or pick another email.',
       });
       return;
     }
@@ -932,6 +1434,7 @@ async function startServer() {
     const account: StoredAccount = {
       username: rawUser,
       usernameKey: key,
+      ...(rawEmail ? { email: rawEmail } : {}),
       salt,
       passwordHash,
       saveData: defaultSave(),
@@ -952,29 +1455,57 @@ async function startServer() {
   });
 
   app.post('/api/auth/login', (req, res) => {
-    const rawUser = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+    const rawInput = typeof req.body?.username === 'string'
+      ? req.body.username.trim()
+      : typeof req.body?.email === 'string'
+        ? req.body.email.trim()
+        : '';
+    const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    if (!rawUser || !password) {
-      res.status(400).json({ error: 'Enter your guest username and password.' });
+    if (!rawInput || !password) {
+      res.status(400).json({ error: 'Enter your email / username and password.' });
       return;
     }
-    const key = normalizeKey(rawUser);
-    const account = store.accounts[key];
-    if (!account) {
-      res.status(401).json({ error: 'Guest account not found. Create it first or check spelling.' });
+    const directKey = normalizeKey(rawInput);
+    const prefixKey = rawInput.includes('@')
+      ? normalizeKey(rawInput.split('@')[0] || '')
+      : rawEmail.includes('@')
+        ? normalizeKey(rawEmail.split('@')[0] || '')
+        : '';
+    const byEmail = rawEmail || (rawInput.includes('@') ? rawInput.toLowerCase() : '');
+
+    const candidates: StoredAccount[] = [];
+    const pushCandidate = (acc: StoredAccount | undefined) => {
+      if (acc && !candidates.some((c) => c.usernameKey === acc.usernameKey)) {
+        candidates.push(acc);
+      }
+    };
+    if (prefixKey) pushCandidate(store.accounts[prefixKey]);
+    pushCandidate(store.accounts[directKey]);
+    if (byEmail) {
+      for (const acc of Object.values(store.accounts)) {
+        if (acc.email?.toLowerCase() === byEmail) pushCandidate(acc);
+      }
+    }
+
+    if (candidates.length === 0) {
+      res.status(401).json({ error: 'Account not found. Register first or check spelling.' });
       return;
     }
 
-    let valid = false;
-    if (key === OWNER_KEY && process.env.OWNER_PASSCODE?.trim()) {
-      valid = verifyPlainSecretEqual(password, process.env.OWNER_PASSCODE.trim());
-    } else {
-      valid = verifyPasswordHash(password, account.salt, account.passwordHash);
-    }
-    if (!valid) {
-      res.status(401).json({ error: 'Incorrect password for this guest account.' });
+    const verifyAcc = (acc: StoredAccount) => {
+      if (acc.usernameKey === OWNER_KEY && process.env.OWNER_PASSCODE?.trim()) {
+        return verifyPlainSecretEqual(password, process.env.OWNER_PASSCODE.trim());
+      }
+      return verifyPasswordHash(password, acc.salt, acc.passwordHash);
+    };
+
+    const account = candidates.find(verifyAcc);
+    if (!account) {
+      res.status(401).json({ error: 'Incorrect password for this account.' });
       return;
     }
+    const key = account.usernameKey;
 
     const token = signSessionToken(key);
     setSessionCookie(res, req, token);
@@ -1199,7 +1730,7 @@ async function startServer() {
       nextAccess.isAdmin !== prevAccess.isAdmin ||
       nextAccess.permissions.join(',') !== prevAccess.permissions.join(',');
     if (accessChanged) {
-      notifyUserAccessChanged(account.usernameKey);
+      hooks.notifyUserAccessChanged(account.usernameKey);
     }
     res.json({ ok: true, save: normalized, access: nextAccess });
   });
@@ -1246,222 +1777,6 @@ async function startServer() {
     });
   });
 
-  function ingestPlayerTelemetry(
-    account: StoredAccount,
-    access: AccessPayload,
-    body: Record<string, unknown>,
-    streamingVision = false
-  ): { entry: LivePlayerTelemetry; strikes: number; banned: boolean } {
-    const now = Date.now();
-    const clampNum = (v: unknown, min: number, max: number, fallback: number) => {
-      const n = Number(v);
-      return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
-    };
-
-    const mode = String(body?.mode || 'lobby').trim().slice(0, 24) || 'lobby';
-    const rawStatus = String(body?.status || '').trim();
-    const status: LivePlayerTelemetry['status'] =
-      rawStatus === 'playing' || rawStatus === 'paused' || rawStatus === 'lobby'
-        ? rawStatus
-        : mode === 'lobby'
-          ? 'lobby'
-          : 'playing';
-    const roomCode = String(body?.roomCode || '').trim().toUpperCase().slice(0, 16);
-    const wave = Math.round(clampNum(body?.wave, 0, 1_000_000, 0));
-    const rawHealth = Number(body?.health);
-    const health = Math.round(clampNum(body?.health, 0, 1000, 100));
-    const armorHp = Math.round(clampNum(body?.armorHp, 0, 50_000_000, 0));
-    const armorMax = Math.round(clampNum(body?.armorMax, 0, 50_000_000, 0));
-    const x = Number(clampNum(body?.x, -260, 260, 0).toFixed(2));
-    const y = Number(clampNum(body?.y, -20, 120, 0).toFixed(2));
-    const z = Number(clampNum(body?.z, -350, 260, 12).toFixed(2));
-    const yaw = Number(clampNum(body?.yaw, -999, 999, 0).toFixed(2));
-    const pitch = Number(clampNum(body?.pitch, -1.6, 1.6, 0).toFixed(2));
-    const kills = Math.round(clampNum(body?.kills, 0, 10_000_000, 0));
-    const equippedKnife = String(body?.equippedKnife || 'Steel Dagger').slice(0, 60);
-    const equippedAbility = String(body?.equippedAbility || 'None').slice(0, 40);
-    const abilityEvoName = String(body?.abilityEvoName || 'None').slice(0, 60);
-
-    const rawFrame = typeof body?.frameDataUrl === 'string' ? body.frameDataUrl : '';
-    const validFrame =
-      rawFrame.length > 0 &&
-      rawFrame.length <= 120_000 &&
-      /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(rawFrame)
-        ? rawFrame
-        : '';
-
-    const prevLive = livePlayers.get(account.usernameKey);
-    if (!access.isSuperAdmin) {
-      if (Number.isFinite(rawHealth) && (rawHealth > 105 || rawHealth < -5)) {
-        recordAntiCheatStrike(account, `God-mode / invalid HP detected (${Math.round(rawHealth)} HP)`, 'critical');
-      }
-      if (Array.isArray(body?.tamperFlags)) {
-        for (const flag of body.tamperFlags.slice(0, 3)) {
-          const cleanFlag = String(flag || '').trim().slice(0, 48);
-          if (cleanFlag) {
-            recordAntiCheatStrike(
-              account,
-              `Client integrity violation: ${cleanFlag}`,
-              cleanFlag === 'memory_tamper' || cleanFlag === 'hp_tamper' ? 'critical' : 'warn'
-            );
-          }
-        }
-      }
-      if (prevLive && prevLive.mode === mode && mode !== 'lobby' && prevLive.roomCode === roomCode) {
-        const dtSec = Math.max(0.2, (now - prevLive.updatedAt) / 1000);
-        const duelWarp =
-          (prevLive.z > -140 && z < -160) ||
-          (prevLive.z < -160 && z > -140);
-        const pvpRespawn = mode === 'pvp' && health >= 95 && prevLive.health < 50;
-        if (!duelWarp && !pvpRespawn) {
-          const dist = Math.hypot(x - prevLive.x, z - prevLive.z);
-          if (dist > Math.max(52, dtSec * 52)) {
-            recordAntiCheatStrike(
-              account,
-              `Extreme teleport / speed anomaly (${dist.toFixed(1)}m in ${dtSec.toFixed(1)}s)`,
-              'warn'
-            );
-          }
-        }
-      }
-    }
-
-    const ac = store.antiCheat[account.usernameKey];
-    const saved = normalizeSaveData(account.saveData);
-    const resolvedRole: LivePlayerTelemetry['role'] = access.isSuperAdmin
-      ? 'owner'
-      : access.role !== 'none'
-        ? access.role
-        : saved.platinumEmperor
-          ? 'emperor'
-          : 'player';
-
-    const entry: LivePlayerTelemetry = {
-      usernameKey: account.usernameKey,
-      username: account.username,
-      role: resolvedRole,
-      mode,
-      status,
-      roomCode,
-      wave,
-      health,
-      armorHp,
-      armorMax,
-      coins: saved.coins,
-      skillLevel: saved.skillLevel,
-      equippedKnife,
-      equippedAbility,
-      abilityEvoName,
-      x,
-      y,
-      z,
-      yaw,
-      pitch,
-      kills,
-      platinumEmperor: saved.platinumEmperor,
-      frameDataUrl: validFrame || prevLive?.frameDataUrl || '',
-      streamingVision: streamingVision || Boolean(prevLive?.streamingVision && now - prevLive.updatedAt < 4000),
-      strikes: ac?.strikes ?? 0,
-      lastFlag: ac?.lastReason ?? '',
-      updatedAt: now,
-    };
-    livePlayers.set(account.usernameKey, entry);
-
-    return {
-      entry,
-      strikes: ac?.strikes ?? 0,
-      banned: Boolean(store.bans[account.usernameKey]),
-    };
-  }
-
-  function ensureLivePlayerEntry(
-    account: StoredAccount,
-    access: AccessPayload,
-    overrides?: Partial<Pick<LivePlayerTelemetry, 'mode' | 'status' | 'roomCode' | 'x' | 'y' | 'z' | 'yaw' | 'health' | 'kills'>>
-  ): LivePlayerTelemetry {
-    const now = Date.now();
-    const prev = livePlayers.get(account.usernameKey);
-    const saved = normalizeSaveData(account.saveData);
-    const resolvedRole: LivePlayerTelemetry['role'] = access.isSuperAdmin
-      ? 'owner'
-      : access.role !== 'none'
-        ? access.role
-        : saved.platinumEmperor
-          ? 'emperor'
-          : 'player';
-    const entry: LivePlayerTelemetry = {
-      usernameKey: account.usernameKey,
-      username: account.username,
-      role: resolvedRole,
-      mode: overrides?.mode ?? prev?.mode ?? 'lobby',
-      status: overrides?.status ?? prev?.status ?? ((overrides?.mode ?? prev?.mode ?? 'lobby') === 'lobby' ? 'lobby' : 'playing'),
-      roomCode: overrides?.roomCode ?? prev?.roomCode ?? '',
-      wave: prev?.wave ?? 0,
-      health: overrides?.health ?? prev?.health ?? 100,
-      armorHp: prev?.armorHp ?? saved.armorHp,
-      armorMax: prev?.armorMax ?? 100,
-      coins: saved.coins,
-      skillLevel: saved.skillLevel,
-      equippedKnife: prev?.equippedKnife ?? 'Steel Dagger',
-      equippedAbility: prev?.equippedAbility ?? (saved.equippedAbility || 'None'),
-      abilityEvoName: prev?.abilityEvoName ?? (saved.equippedAbility || 'None'),
-      x: overrides?.x ?? prev?.x ?? 0,
-      y: overrides?.y ?? prev?.y ?? 0,
-      z: overrides?.z ?? prev?.z ?? 12,
-      yaw: overrides?.yaw ?? prev?.yaw ?? 0,
-      pitch: prev?.pitch ?? 0,
-      kills: overrides?.kills ?? prev?.kills ?? 0,
-      platinumEmperor: saved.platinumEmperor,
-      frameDataUrl: prev?.frameDataUrl ?? '',
-      streamingVision: prev?.streamingVision ?? false,
-      strikes: store.antiCheat[account.usernameKey]?.strikes ?? prev?.strikes ?? 0,
-      lastFlag: store.antiCheat[account.usernameKey]?.lastReason ?? prev?.lastFlag ?? '',
-      updatedAt: now,
-    };
-    livePlayers.set(account.usernameKey, entry);
-    return entry;
-  }
-
-  function serializeTrackedPlayers(): { players: LivePlayerTelemetry[]; antiCheatRecords: AntiCheatRecord[] } {
-    const now = Date.now();
-    const players: LivePlayerTelemetry[] = [];
-    for (const [key, entry] of livePlayers.entries()) {
-      const hasOpenSocket = Boolean(
-        trackSockets.get(key)?.size &&
-          Array.from(trackSockets.get(key)!).some((s) => s.readyState === WebSocket.OPEN)
-      );
-      if (!hasOpenSocket && now - entry.updatedAt > 45_000) {
-        livePlayers.delete(key);
-        continue;
-      }
-      const acc = store.accounts[key];
-      const ac = store.antiCheat[key];
-      const saved = acc ? normalizeSaveData(acc.saveData) : null;
-      const access = computeAccess(key);
-      const resolvedRole: LivePlayerTelemetry['role'] = access.isSuperAdmin
-        ? 'owner'
-        : access.role !== 'none'
-          ? access.role
-          : saved?.platinumEmperor || entry.platinumEmperor
-            ? 'emperor'
-            : 'player';
-      players.push({
-        ...entry,
-        role: resolvedRole,
-        coins: saved ? saved.coins : entry.coins,
-        skillLevel: saved ? saved.skillLevel : entry.skillLevel,
-        platinumEmperor: saved ? saved.platinumEmperor : entry.platinumEmperor,
-        strikes: ac?.strikes ?? entry.strikes,
-        lastFlag: ac?.lastReason ?? entry.lastFlag,
-      });
-    }
-    players.sort((a, b) => (a.usernameKey === OWNER_KEY ? -1 : b.usernameKey === OWNER_KEY ? 1 : b.updatedAt - a.updatedAt));
-    const antiCheatRecords = Object.values(store.antiCheat)
-      .sort((a, b) => b.lastDetectedAt - a.lastDetectedAt)
-      .slice(0, 50);
-    return { players, antiCheatRecords };
-  }
-
   // --- Live Telemetry, First-Person Vision & Anti-Cheat ---
   app.post('/api/telemetry/heartbeat', requireAuth, requireUnbanned, (req: AuthenticatedRequest, res) => {
     const result = ingestPlayerTelemetry(
@@ -1477,7 +1792,7 @@ async function startServer() {
   });
 
   app.get('/api/admin/players', requireAuth, requireUnbanned, requireVisionViewer, (_req, res) => {
-    res.json(serializeTrackedPlayers());
+    res.json(serializeTrackedPlayersWithHooks(hooks.hasTrackSocket));
   });
 
   app.post('/api/admin/anticheat/action', requireAuth, requireUnbanned, requireStaffManager, (req: AuthenticatedRequest, res) => {
@@ -1535,9 +1850,9 @@ async function startServer() {
     };
     delete store.grants[targetKey];
     livePlayers.delete(targetKey);
-    disconnectBannedUser(targetKey);
+    hooks.disconnectBannedUser(targetKey);
     flushStoreSync();
-    broadcastTrackRosterToWatchers();
+    hooks.broadcastTrackRosterToWatchers();
     res.json({ ok: true });
   });
 
@@ -1549,7 +1864,7 @@ async function startServer() {
   app.get('/api/admin/accounts', requireAuth, requireUnbanned, requireStaffManager, (_req, res) => {
     const accounts = Object.values(store.accounts).map((acc) => {
       const access = computeAccess(acc.usernameKey);
-      const online = livePlayers.has(acc.usernameKey) || Boolean(trackSockets.get(acc.usernameKey)?.size);
+      const online = hooks.isAccountOnline(acc.usernameKey);
       return {
         username: acc.username,
         usernameKey: acc.usernameKey,
@@ -1621,7 +1936,7 @@ async function startServer() {
     };
     store.grants[targetKey] = entry;
     flushStoreSync();
-    notifyUserAccessChanged(targetKey);
+    hooks.notifyUserAccessChanged(targetKey);
     res.json({ grant: entry, accountExists });
   });
 
@@ -1653,7 +1968,7 @@ async function startServer() {
       existing.permissions = perms;
       existing.updatedAt = Date.now();
       flushStoreSync();
-      notifyUserAccessChanged(targetKey);
+      hooks.notifyUserAccessChanged(targetKey);
       res.json({ grant: existing });
     }
   );
@@ -1677,7 +1992,7 @@ async function startServer() {
       }
       delete store.grants[targetKey];
       flushStoreSync();
-      notifyUserAccessChanged(targetKey);
+      hooks.notifyUserAccessChanged(targetKey);
       res.json({ ok: true });
     }
   );
@@ -1689,14 +2004,25 @@ async function startServer() {
   app.post('/api/admin/bans', requireAuth, requireUnbanned, requireStaffManager, (req: AuthenticatedRequest, res) => {
     const rawTarget = typeof req.body?.target === 'string' ? req.body.target.trim() : '';
     const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 160) : '';
-    const targetKey = normalizeKey(rawTarget);
-    if (targetKey.length < 3 || targetKey.length > 32) {
-      res.status(400).json({ error: 'Enter a valid guest username to ban.' });
+    const directKey = normalizeKey(rawTarget);
+    const emailPrefixKey = rawTarget.includes('@') ? normalizeKey(rawTarget.split('@')[0] || '') : '';
+    const matchedAccount =
+      store.accounts[directKey] ||
+      (emailPrefixKey ? store.accounts[emailPrefixKey] : undefined) ||
+      (rawTarget.includes('@')
+        ? Object.values(store.accounts).find((a) => a.email?.toLowerCase() === rawTarget.toLowerCase())
+        : undefined);
+    const targetKey = matchedAccount?.usernameKey || emailPrefixKey || directKey;
+    if (targetKey.length < 3 || targetKey.length > 64) {
+      res.status(400).json({ error: 'Enter a valid guest username or email to ban.' });
       return;
     }
     const caller = req.authAccount!;
     const callerIsOwner = req.authAccess!.isSuperAdmin;
-    if (targetKey === OWNER_KEY || targetKey === caller.usernameKey) {
+    if (
+      isOwnerIdentity(targetKey, matchedAccount?.email || rawTarget) ||
+      targetKey === caller.usernameKey
+    ) {
       res.status(403).json({ error: 'You cannot ban the Owner or yourself.' });
       return;
     }
@@ -1706,8 +2032,8 @@ async function startServer() {
       return;
     }
 
-    const accountExists = Boolean(store.accounts[targetKey]);
-    const displayUser = store.accounts[targetKey]?.username ?? rawTarget;
+    const accountExists = Boolean(matchedAccount || store.accounts[targetKey]);
+    const displayUser = matchedAccount?.username ?? store.accounts[targetKey]?.username ?? rawTarget;
     const entry: StoredBan = {
       banKey: targetKey,
       targetType: 'username',
@@ -1717,11 +2043,17 @@ async function startServer() {
       bannedAt: Date.now(),
     };
     store.bans[targetKey] = entry;
+    if (emailPrefixKey && emailPrefixKey !== targetKey) {
+      store.bans[emailPrefixKey] = entry;
+    }
+    if (directKey && directKey !== targetKey) {
+      store.bans[directKey] = entry;
+    }
     delete store.grants[targetKey];
     livePlayers.delete(targetKey);
-    disconnectBannedUser(targetKey);
+    hooks.disconnectBannedUser(targetKey);
     flushStoreSync();
-    broadcastTrackRosterToWatchers();
+    hooks.broadcastTrackRosterToWatchers();
     res.json({ ban: entry, accountExists });
   });
 
@@ -1732,9 +2064,13 @@ async function startServer() {
     requireStaffManager,
     (req: AuthenticatedRequest, res) => {
       const banKey = normalizeKey(String(req.params.banKey || ''));
-      delete store.bans[banKey];
+      for (const [k, b] of Object.entries(store.bans)) {
+        if (k === banKey || b.banKey === banKey) {
+          delete store.bans[k];
+        }
+      }
       flushStoreSync();
-      notifyUserAccessChanged(banKey);
+      hooks.notifyUserAccessChanged(banKey);
       res.json({ ok: true });
     }
   );
@@ -1927,7 +2263,7 @@ async function startServer() {
     room.updatedAt = Date.now();
     schedulePersist();
     if (status === 'kicked') {
-      notifyRoomKick(code, targetUid, req.authAccount!.username);
+      hooks.notifyRoomKick(code, targetUid, req.authAccount!.username);
     }
     res.json({ ok: true });
   });
@@ -1961,7 +2297,7 @@ async function startServer() {
     member.updatedAt = Date.now();
     room.updatedAt = Date.now();
     schedulePersist();
-    notifyRoomKick(code, targetUid, req.authAccount!.username);
+    hooks.notifyRoomKick(code, targetUid, req.authAccount!.username);
     res.json({ ok: true, kickedUid: targetUid, kickedName: member.displayName });
   });
 
@@ -1997,6 +2333,458 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  // Leaderboard (no emails, no hashes, public rankings)
+  app.get('/api/leaderboard', requireAuth, requireUnbanned, (req: AuthenticatedRequest, res) => {
+    const sortBy = String(req.query.sort || 'coins');
+    const entries = Object.values(store.accounts)
+      .filter((acc) => !store.bans[acc.usernameKey])
+      .map((acc) => {
+        const save = normalizeSaveData(acc.saveData);
+        return {
+          usernameKey: acc.usernameKey,
+          username: acc.username,
+          role: roleBadgeFor(acc.usernameKey),
+          online: hooks.isAccountOnline(acc.usernameKey),
+          coins: save.coins,
+          totalKills: save.stats.totalKills,
+          highestWave: save.stats.highestWave,
+          bestDuelStreak: save.bestDuelStreak,
+          skillLevel: save.skillLevel,
+          badgeCount: save.ownedBadges.length + (save.platinumEmperor && !save.ownedBadges.includes('platinum_emperor') ? 1 : 0),
+          titleCount: save.unlockedTitles.length,
+          equippedTitle: save.equippedTitle,
+          isFriend: areFriends(req.authAccount!.usernameKey, acc.usernameKey),
+          isSelf: acc.usernameKey === req.authAccount!.usernameKey,
+        };
+      });
+
+    entries.sort((a, b) => {
+      if (sortBy === 'kills') return b.totalKills - a.totalKills || b.coins - a.coins;
+      if (sortBy === 'wave') return b.highestWave - a.highestWave || b.totalKills - a.totalKills;
+      if (sortBy === 'streak') return b.bestDuelStreak - a.bestDuelStreak || b.totalKills - a.totalKills;
+      if (sortBy === 'badges') return b.badgeCount - a.badgeCount || b.titleCount - a.titleCount || b.coins - a.coins;
+      return b.coins - a.coins || b.totalKills - a.totalKills;
+    });
+
+    res.json({ leaderboard: entries.slice(0, 100), totalPlayers: entries.length });
+  });
+
+  // Global & Room Chat
+  app.get('/api/chat/messages', requireAuth, requireUnbanned, (req: AuthenticatedRequest, res) => {
+    const scope = req.query.scope === 'room' ? 'room' : 'global';
+    if (scope === 'room') {
+      const roomCode = String(req.query.roomCode || '').trim().toUpperCase().replace(/[^A-Z0-9_]/g, '');
+      const room = store.rooms[roomCode];
+      if (!room) {
+        res.json({ messages: [] });
+        return;
+      }
+      const member = room.members[req.authAccount!.usernameKey];
+      if (!member && room.hostUid !== req.authAccount!.usernameKey && !req.authAccess?.isSuperAdmin) {
+        res.status(403).json({ error: 'Join the room to read room chat.' });
+        return;
+      }
+      res.json({ messages: (store.roomChats[roomCode] || []).slice(-80) });
+      return;
+    }
+    res.json({ messages: store.globalChat.slice(-100) });
+  });
+
+  app.post('/api/chat/messages', requireAuth, requireUnbanned, (req: AuthenticatedRequest, res) => {
+    const account = req.authAccount!;
+    const rawText = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+    const text = rawText.replace(/\s+/g, ' ').slice(0, 260);
+    if (!text) {
+      res.status(400).json({ error: 'Message cannot be empty.' });
+      return;
+    }
+    const scope: 'global' | 'room' = req.body?.scope === 'room' ? 'room' : 'global';
+    const msg: StoredChatMessage = {
+      id: crypto.randomUUID(),
+      scope,
+      fromKey: account.usernameKey,
+      fromName: account.username,
+      role: roleBadgeFor(account.usernameKey),
+      text,
+      at: Date.now(),
+    };
+    if (scope === 'room') {
+      const roomCode = String(req.body?.roomCode || '').trim().toUpperCase().replace(/[^A-Z0-9_]/g, '');
+      const room = store.rooms[roomCode];
+      if (!room) {
+        res.status(404).json({ error: 'Room not found.' });
+        return;
+      }
+      const member = room.members[account.usernameKey];
+      if (member?.status === 'kicked' || (!member && room.hostUid !== account.usernameKey && !req.authAccess?.isSuperAdmin)) {
+        res.status(403).json({ error: 'You cannot send messages in this room.' });
+        return;
+      }
+      msg.roomCode = roomCode;
+      if (!Array.isArray(store.roomChats[roomCode])) store.roomChats[roomCode] = [];
+      store.roomChats[roomCode].push(msg);
+      if (store.roomChats[roomCode].length > 80) store.roomChats[roomCode] = store.roomChats[roomCode].slice(-80);
+      schedulePersist();
+      for (const m of Object.values(room.members)) {
+        if (m.status === 'approved') hooks.sendToUser(m.uid, 'social:chat', msg);
+      }
+      res.status(201).json({ message: msg });
+      return;
+    }
+    store.globalChat.push(msg);
+    if (store.globalChat.length > 120) store.globalChat = store.globalChat.slice(-120);
+    schedulePersist();
+    hooks.broadcastAllUsers('social:chat', msg);
+    res.status(201).json({ message: msg });
+  });
+
+  // Friends System
+  app.get('/api/friends', requireAuth, requireUnbanned, (req: AuthenticatedRequest, res) => {
+    const me = req.authAccount!.usernameKey;
+    const friendKeys = Array.isArray(store.friends[me]) ? store.friends[me] : [];
+    const friends = friendKeys
+      .map((fk) => {
+        const acc = store.accounts[fk];
+        if (!acc) return null;
+        const live = livePlayers.get(fk);
+        return {
+          usernameKey: fk,
+          username: acc.username,
+          role: roleBadgeFor(fk),
+          online: hooks.isAccountOnline(fk),
+          status: live?.status ?? (hooks.isAccountOnline(fk) ? 'lobby' : 'offline'),
+          mode: live?.mode ?? '',
+          roomCode: live?.roomCode ?? '',
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => Boolean(x))
+      .sort((a, b) => Number(b.online) - Number(a.online) || a.username.localeCompare(b.username));
+
+    const incoming = store.friendRequests.filter((r) => r.status === 'pending' && r.toKey === me);
+    const outgoing = store.friendRequests.filter((r) => r.status === 'pending' && r.fromKey === me);
+    res.json({ friends, incoming, outgoing });
+  });
+
+  app.post('/api/friends/request', requireAuth, requireUnbanned, (req: AuthenticatedRequest, res) => {
+    const me = req.authAccount!;
+    const targetKey = normalizeKey(String(req.body?.username || ''));
+    if (!targetKey || !USERNAME_RE.test(targetKey)) {
+      res.status(400).json({ error: 'Enter a valid player username.' });
+      return;
+    }
+    if (targetKey === me.usernameKey) {
+      res.status(400).json({ error: 'You cannot add yourself as a friend.' });
+      return;
+    }
+    const target = store.accounts[targetKey];
+    if (!target) {
+      res.status(404).json({ error: `Player "${req.body?.username}" not found.` });
+      return;
+    }
+    if (areFriends(me.usernameKey, targetKey)) {
+      res.json({ ok: true, alreadyFriends: true, message: `You are already friends with ${target.username}.` });
+      return;
+    }
+    // Auto-accept if target already sent us a pending request
+    const reverse = store.friendRequests.find(
+      (r) => r.status === 'pending' && r.fromKey === targetKey && r.toKey === me.usernameKey
+    );
+    if (reverse) {
+      reverse.status = 'accepted';
+      reverse.updatedAt = Date.now();
+      addFriendLink(me.usernameKey, targetKey);
+      schedulePersist();
+      hooks.sendToUser(targetKey, 'social:friend_update', { type: 'accepted', byName: me.username });
+      hooks.sendToUser(me.usernameKey, 'social:friend_update', { type: 'accepted', byName: target.username });
+      res.json({ ok: true, accepted: true, message: `You and ${target.username} are now friends!` });
+      return;
+    }
+    const existing = store.friendRequests.find(
+      (r) => r.status === 'pending' && r.fromKey === me.usernameKey && r.toKey === targetKey
+    );
+    if (existing) {
+      res.json({ ok: true, message: `Friend request already sent to ${target.username}.` });
+      return;
+    }
+    const request: StoredFriendRequest = {
+      id: crypto.randomUUID(),
+      fromKey: me.usernameKey,
+      fromName: me.username,
+      toKey: targetKey,
+      toName: target.username,
+      status: 'pending',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    store.friendRequests.push(request);
+    if (store.friendRequests.length > 300) store.friendRequests = store.friendRequests.slice(-300);
+    schedulePersist();
+    hooks.sendToUser(targetKey, 'social:friend_update', { type: 'request', fromName: me.username });
+    res.status(201).json({ ok: true, request, message: `Friend request sent to ${target.username}!` });
+  });
+
+  app.post('/api/friends/respond', requireAuth, requireUnbanned, (req: AuthenticatedRequest, res) => {
+    const me = req.authAccount!;
+    const requestId = String(req.body?.requestId || '');
+    const accept = Boolean(req.body?.accept);
+    const reqDoc = store.friendRequests.find(
+      (r) => r.id === requestId && r.toKey === me.usernameKey && r.status === 'pending'
+    );
+    if (!reqDoc) {
+      res.status(404).json({ error: 'Friend request not found.' });
+      return;
+    }
+    reqDoc.status = accept ? 'accepted' : 'declined';
+    reqDoc.updatedAt = Date.now();
+    if (accept) {
+      addFriendLink(reqDoc.fromKey, reqDoc.toKey);
+    }
+    schedulePersist();
+    hooks.sendToUser(reqDoc.fromKey, 'social:friend_update', {
+      type: accept ? 'accepted' : 'declined',
+      byName: me.username,
+    });
+    res.json({ ok: true, status: reqDoc.status });
+  });
+
+  app.delete('/api/friends/:friendKey', requireAuth, requireUnbanned, (req: AuthenticatedRequest, res) => {
+    const me = req.authAccount!.usernameKey;
+    const friendKey = normalizeKey(String(req.params.friendKey || ''));
+    removeFriendLink(me, friendKey);
+    schedulePersist();
+    hooks.sendToUser(friendKey, 'social:friend_update', { type: 'removed', byName: req.authAccount!.username });
+    res.json({ ok: true });
+  });
+
+  // Private Friend Chatting (DMs — strictly between accepted friends)
+  app.get('/api/dm/:friendKey', requireAuth, requireUnbanned, (req: AuthenticatedRequest, res) => {
+    const me = req.authAccount!.usernameKey;
+    const friendKey = normalizeKey(String(req.params.friendKey || ''));
+    if (!areFriends(me, friendKey)) {
+      res.status(403).json({ error: 'Private chat is only available between accepted friends.' });
+      return;
+    }
+    const dmKey = makeDmKey(me, friendKey);
+    res.json({ messages: (store.directMessages[dmKey] || []).slice(-100) });
+  });
+
+  app.post('/api/dm/:friendKey', requireAuth, requireUnbanned, (req: AuthenticatedRequest, res) => {
+    const me = req.authAccount!;
+    const friendKey = normalizeKey(String(req.params.friendKey || ''));
+    const friend = store.accounts[friendKey];
+    if (!friend || !areFriends(me.usernameKey, friendKey)) {
+      res.status(403).json({ error: 'Private chat is only available between accepted friends.' });
+      return;
+    }
+    const text = (typeof req.body?.text === 'string' ? req.body.text.trim() : '')
+      .replace(/\s+/g, ' ')
+      .slice(0, 300);
+    if (!text) {
+      res.status(400).json({ error: 'Message cannot be empty.' });
+      return;
+    }
+    const dmKey = makeDmKey(me.usernameKey, friendKey);
+    const msg: StoredChatMessage = {
+      id: crypto.randomUUID(),
+      scope: 'dm',
+      dmKey,
+      fromKey: me.usernameKey,
+      fromName: me.username,
+      toKey: friendKey,
+      toName: friend.username,
+      role: roleBadgeFor(me.usernameKey),
+      text,
+      at: Date.now(),
+    };
+    if (!Array.isArray(store.directMessages[dmKey])) store.directMessages[dmKey] = [];
+    store.directMessages[dmKey].push(msg);
+    if (store.directMessages[dmKey].length > 100) {
+      store.directMessages[dmKey] = store.directMessages[dmKey].slice(-100);
+    }
+    schedulePersist();
+    hooks.sendToUser(me.usernameKey, 'social:dm', msg);
+    hooks.sendToUser(friendKey, 'social:dm', msg);
+    res.status(201).json({ message: msg });
+  });
+
+  // Trading System (coins, badges, crates, knife skins, titles, skills, turret skins) + History
+  app.get('/api/trades', requireAuth, requireUnbanned, (req: AuthenticatedRequest, res) => {
+    const me = req.authAccount!.usernameKey;
+    const mine = store.trades
+      .filter((t) => t.fromKey === me || t.toKey === me)
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    const incoming = mine.filter((t) => t.status === 'pending' && t.toKey === me);
+    const outgoing = mine.filter((t) => t.status === 'pending' && t.fromKey === me);
+    const history = mine.filter((t) => t.status !== 'pending').slice(0, 80);
+    res.json({ incoming, outgoing, history });
+  });
+
+  app.post('/api/trades', requireAuth, requireUnbanned, (req: AuthenticatedRequest, res) => {
+    const me = req.authAccount!;
+    const targetKey = normalizeKey(String(req.body?.toUsername || ''));
+    if (!targetKey || targetKey === me.usernameKey) {
+      res.status(400).json({ error: 'Choose another player to trade with.' });
+      return;
+    }
+    const target = store.accounts[targetKey];
+    if (!target || store.bans[targetKey]) {
+      res.status(404).json({ error: 'Target player not found or unavailable.' });
+      return;
+    }
+    const offer = sanitizeTradeBundle(req.body?.offer);
+    const request = sanitizeTradeBundle(req.body?.request);
+    if (!offer || !request) {
+      res.status(400).json({ error: 'Invalid trade amounts or items.' });
+      return;
+    }
+    if (isBundleEmpty(offer) && isBundleEmpty(request)) {
+      res.status(400).json({ error: 'Add at least one coin amount or item to trade.' });
+      return;
+    }
+    // Check sender currently owns what they are offering
+    const mySave = normalizeSaveData(me.saveData);
+    const myErr = verifyOwnsBundle(mySave, offer, me.username);
+    if (myErr) {
+      res.status(400).json({ error: myErr });
+      return;
+    }
+    const note = (typeof req.body?.note === 'string' ? req.body.note.trim() : '').slice(0, 120);
+    const now = Date.now();
+    const trade: StoredTrade = {
+      id: crypto.randomUUID(),
+      fromKey: me.usernameKey,
+      fromName: me.username,
+      toKey: targetKey,
+      toName: target.username,
+      offer,
+      request,
+      note,
+      status: 'pending',
+      createdAt: now,
+      updatedAt: now,
+    };
+    store.trades.push(trade);
+    if (store.trades.length > 250) store.trades = store.trades.slice(-250);
+    schedulePersist();
+    hooks.sendToUser(targetKey, 'social:trade_update', trade);
+    res.status(201).json({ trade });
+  });
+
+  app.post('/api/trades/:id/respond', requireAuth, requireUnbanned, (req: AuthenticatedRequest, res) => {
+    const me = req.authAccount!;
+    const tradeId = String(req.params.id || '');
+    const action = String(req.body?.action || '');
+    const trade = store.trades.find((t) => t.id === tradeId);
+    if (!trade) {
+      res.status(404).json({ error: 'Trade not found.' });
+      return;
+    }
+    if (trade.status !== 'pending') {
+      res.status(409).json({ error: `This trade is already ${trade.status}.` });
+      return;
+    }
+    if (action === 'cancel') {
+      if (trade.fromKey !== me.usernameKey) {
+        res.status(403).json({ error: 'Only the sender can cancel this trade.' });
+        return;
+      }
+      trade.status = 'cancelled';
+      trade.updatedAt = Date.now();
+      schedulePersist();
+      hooks.sendToUser(trade.toKey, 'social:trade_update', trade);
+      res.json({ trade });
+      return;
+    }
+    if (trade.toKey !== me.usernameKey) {
+      res.status(403).json({ error: 'Only the recipient can accept or decline this trade.' });
+      return;
+    }
+    if (action === 'decline') {
+      trade.status = 'declined';
+      trade.updatedAt = Date.now();
+      schedulePersist();
+      hooks.sendToUser(trade.fromKey, 'social:trade_update', trade);
+      res.json({ trade });
+      return;
+    }
+    if (action !== 'accept') {
+      res.status(400).json({ error: 'Invalid trade action.' });
+      return;
+    }
+
+    const fromAcc = store.accounts[trade.fromKey];
+    const toAcc = store.accounts[trade.toKey];
+    if (!fromAcc || !toAcc || store.bans[trade.fromKey] || store.bans[trade.toKey]) {
+      trade.status = 'failed';
+      trade.failReason = 'One of the accounts is no longer available.';
+      trade.updatedAt = Date.now();
+      schedulePersist();
+      res.status(400).json({ error: trade.failReason, trade });
+      return;
+    }
+
+    // Atomic verification BEFORE mutating either save
+    const fromSave = normalizeSaveData(fromAcc.saveData);
+    const toSave = normalizeSaveData(toAcc.saveData);
+    const fromErr = verifyOwnsBundle(fromSave, trade.offer, fromAcc.username);
+    const toErr = verifyOwnsBundle(toSave, trade.request, toAcc.username);
+    if (fromErr || toErr) {
+      trade.status = 'failed';
+      trade.failReason = fromErr || toErr || 'Ownership check failed.';
+      trade.updatedAt = Date.now();
+      schedulePersist();
+      hooks.sendToUser(trade.fromKey, 'social:trade_update', trade);
+      res.status(409).json({ error: trade.failReason, trade });
+      return;
+    }
+
+    // Apply both transfers cleanly (sender -> receiver, receiver -> sender)
+    applyBundleTransfer(fromSave, toSave, trade.offer);
+    applyBundleTransfer(toSave, fromSave, trade.request);
+
+    fromAcc.saveData = normalizeSaveData(fromSave);
+    fromAcc.updatedAt = Date.now();
+    toAcc.saveData = normalizeSaveData(toSave);
+    toAcc.updatedAt = Date.now();
+    trade.status = 'accepted';
+    trade.updatedAt = Date.now();
+    schedulePersist();
+
+    hooks.sendToUser(fromAcc.usernameKey, 'social:save_updated', {
+      saveData: fromAcc.saveData,
+      reason: `Trade with ${toAcc.username} completed!`,
+    });
+    hooks.sendToUser(toAcc.usernameKey, 'social:save_updated', {
+      saveData: toAcc.saveData,
+      reason: `Trade with ${fromAcc.username} completed!`,
+    });
+    hooks.sendToUser(fromAcc.usernameKey, 'social:trade_update', trade);
+    hooks.sendToUser(toAcc.usernameKey, 'social:trade_update', trade);
+
+    res.json({ trade, saveData: toAcc.saveData });
+  });
+
+  // Return structured JSON 404 for unknown /api routes instead of falling through to SPA HTML
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API route not found.' });
+  });
+
+  return app;
+}
+
+async function startServer() {
+  const realtimeHooks: ServerRealtimeHooks = {
+    disconnectBannedUser: () => {},
+    notifyUserAccessChanged: () => {},
+    broadcastTrackRosterToWatchers: () => {},
+    sendToUser: () => {},
+    broadcastAllUsers: () => {},
+    notifyRoomKick: () => {},
+    isAccountOnline: (key) => livePlayers.has(key),
+    hasTrackSocket: () => false,
+  };
+
+  const app = createApiApp(realtimeHooks);
   const server = http.createServer(app);
   const wss = new WebSocketServer({ noServer: true });
   const trackWss = new WebSocketServer({ noServer: true });
@@ -2014,6 +2802,50 @@ async function startServer() {
     } catch {
       // Ignore send errors on closing sockets
     }
+  }
+
+  function hasTrackSocket(key: string): boolean {
+    const set = trackSockets.get(key);
+    return Boolean(set?.size && Array.from(set).some((s) => s.readyState === WebSocket.OPEN));
+  }
+
+  function serializeTrackedPlayers() {
+    return serializeTrackedPlayersWithHooks(hasTrackSocket);
+  }
+
+  function isAccountOnline(usernameKey: string): boolean {
+    if (livePlayers.has(usernameKey)) return true;
+    return hasTrackSocket(usernameKey);
+  }
+
+  function sendToUser(usernameKey: string, type: string, payload: unknown): void {
+    const sockets = trackSockets.get(usernameKey);
+    if (!sockets) return;
+    for (const s of sockets) {
+      sendWsJson(s, type, payload);
+    }
+  }
+
+  function broadcastAllUsers(type: string, payload: unknown): void {
+    for (const sockets of trackSockets.values()) {
+      for (const s of sockets) {
+        sendWsJson(s, type, payload);
+      }
+    }
+  }
+
+  function notifyRoomKick(roomCode: string, targetUid: string, byName: string): void {
+    const clean = roomCode.trim().toUpperCase().replace(/[^A-Z0-9_]/g, '');
+    const pvpRoom = pvpRooms.get(clean);
+    if (pvpRoom) {
+      const target = pvpRoom.players.get(targetUid);
+      if (target) {
+        sendWsJson(target.ws, 'pvp:kicked', { roomCode: clean, byName });
+        pvpRoom.players.delete(targetUid);
+        broadcastPvpRoom(pvpRoom, 'pvp:state', serializePvpState(pvpRoom));
+      }
+    }
+    sendToUser(targetUid, 'room:kicked', { roomCode: clean, byName });
   }
 
   function disconnectBannedUser(usernameKey: string): void {
@@ -2122,6 +2954,15 @@ async function startServer() {
     }
   }
 
+  realtimeHooks.disconnectBannedUser = disconnectBannedUser;
+  realtimeHooks.notifyUserAccessChanged = notifyUserAccessChanged;
+  realtimeHooks.broadcastTrackRosterToWatchers = broadcastTrackRosterToWatchers;
+  realtimeHooks.sendToUser = sendToUser;
+  realtimeHooks.broadcastAllUsers = broadcastAllUsers;
+  realtimeHooks.notifyRoomKick = notifyRoomKick;
+  realtimeHooks.isAccountOnline = isAccountOnline;
+  realtimeHooks.hasTrackSocket = hasTrackSocket;
+
   server.on('upgrade', (req, socket, head) => {
     try {
       const host = req.headers.host || 'localhost';
@@ -2142,706 +2983,6 @@ async function startServer() {
     } catch {
       socket.destroy();
     }
-  });
-
-  // --- Social / Chat / Leaderboard / Friends / Private DMs / Atomic Trading ---
-  const VALID_BADGE_IDS = new Set<string>(BADGE_DEFS.map((b) => b.id));
-  const VALID_TITLE_IDS = new Set<string>(TITLE_DEFS.map((t) => t.id));
-  const VALID_ABILITY_IDS = new Set<string>(Object.keys(ABILITIES));
-  const MAX_TURRET_SKIN_ID = TURRET_SKINS.length - 1;
-
-  function makeDmKey(a: string, b: string): string {
-    return a < b ? `${a}__${b}` : `${b}__${a}`;
-  }
-
-  function areFriends(a: string, b: string): boolean {
-    const list = store.friends[a];
-    return Array.isArray(list) && list.includes(b);
-  }
-
-  function addFriendLink(a: string, b: string): void {
-    if (!a || !b || a === b) return;
-    if (!Array.isArray(store.friends[a])) store.friends[a] = [];
-    if (!Array.isArray(store.friends[b])) store.friends[b] = [];
-    if (!store.friends[a].includes(b)) store.friends[a].push(b);
-    if (!store.friends[b].includes(a)) store.friends[b].push(a);
-  }
-
-  function removeFriendLink(a: string, b: string): void {
-    if (Array.isArray(store.friends[a])) {
-      store.friends[a] = store.friends[a].filter((k) => k !== b);
-    }
-    if (Array.isArray(store.friends[b])) {
-      store.friends[b] = store.friends[b].filter((k) => k !== a);
-    }
-  }
-
-  function isAccountOnline(usernameKey: string): boolean {
-    if (livePlayers.has(usernameKey)) return true;
-    const sockets = trackSockets.get(usernameKey);
-    if (!sockets) return false;
-    for (const s of sockets) {
-      if (s.readyState === WebSocket.OPEN) return true;
-    }
-    return false;
-  }
-
-  function roleBadgeFor(usernameKey: string): AdminRole | 'owner' | 'player' {
-    const acc = computeAccess(usernameKey);
-    if (acc.isSuperAdmin) return 'owner';
-    if (acc.role !== 'none') return acc.role;
-    return 'player';
-  }
-
-  function sendToUser(usernameKey: string, type: string, payload: unknown): void {
-    const sockets = trackSockets.get(usernameKey);
-    if (!sockets) return;
-    for (const s of sockets) {
-      sendWsJson(s, type, payload);
-    }
-  }
-
-  function broadcastAllUsers(type: string, payload: unknown): void {
-    for (const sockets of trackSockets.values()) {
-      for (const s of sockets) {
-        sendWsJson(s, type, payload);
-      }
-    }
-  }
-
-  function notifyRoomKick(roomCode: string, targetUid: string, byName: string): void {
-    const clean = roomCode.trim().toUpperCase().replace(/[^A-Z0-9_]/g, '');
-    const pvpRoom = pvpRooms.get(clean);
-    if (pvpRoom) {
-      const target = pvpRoom.players.get(targetUid);
-      if (target) {
-        sendWsJson(target.ws, 'pvp:kicked', { roomCode: clean, byName });
-        pvpRoom.players.delete(targetUid);
-        broadcastPvpRoom(pvpRoom, 'pvp:state', serializePvpState(pvpRoom));
-      }
-    }
-    sendToUser(targetUid, 'room:kicked', { roomCode: clean, byName });
-  }
-
-  function sanitizeTradeBundle(raw: unknown): TradeBundle | null {
-    if (!raw || typeof raw !== 'object') {
-      return { coins: 0, badges: [], crates: [], knifeSkins: [], titles: [], skills: [], turretSkins: [] };
-    }
-    const obj = raw as Record<string, unknown>;
-    const rawCoins = obj.coins === undefined ? 0 : Number(obj.coins);
-    if (!Number.isFinite(rawCoins) || rawCoins < 0 || !Number.isInteger(rawCoins) || rawCoins > MAX_COINS) {
-      return null;
-    }
-    const badges: string[] = [];
-    if (Array.isArray(obj.badges)) {
-      for (const b of obj.badges.slice(0, 10)) {
-        if (typeof b === 'string' && VALID_BADGE_IDS.has(b) && !badges.includes(b)) badges.push(b);
-      }
-    }
-    const crates: number[] = [];
-    if (Array.isArray(obj.crates)) {
-      for (const c of obj.crates.slice(0, 20)) {
-        const n = Number(c);
-        if (Number.isInteger(n) && n >= 0 && n < CHEST_DEFS.length) crates.push(n);
-      }
-    }
-    const knifeSkins: TradeKnifeItem[] = [];
-    const seenKnife = new Set<string>();
-    if (Array.isArray(obj.knifeSkins)) {
-      for (const k of obj.knifeSkins.slice(0, 15)) {
-        if (!k || typeof k !== 'object') continue;
-        const ko = k as Record<string, unknown>;
-        const type = Number(ko.type);
-        const skin = Number(ko.skin);
-        if (
-          Number.isInteger(type) &&
-          type >= 0 &&
-          type < KNIFE_TYPES.length &&
-          Number.isInteger(skin) &&
-          skin >= 0 &&
-          skin < SKINS.length
-        ) {
-          const sig = `${type}:${skin}`;
-          if (!seenKnife.has(sig)) {
-            seenKnife.add(sig);
-            knifeSkins.push({ type, skin });
-          }
-        }
-      }
-    }
-    const titles: string[] = [];
-    if (Array.isArray(obj.titles)) {
-      for (const t of obj.titles.slice(0, 15)) {
-        if (typeof t === 'string' && VALID_TITLE_IDS.has(t) && !titles.includes(t)) titles.push(t);
-      }
-    }
-    const skills: string[] = [];
-    if (Array.isArray(obj.skills)) {
-      for (const s of obj.skills.slice(0, 10)) {
-        if (typeof s === 'string' && VALID_ABILITY_IDS.has(s) && !skills.includes(s)) skills.push(s);
-      }
-    }
-    const turretSkins: number[] = [];
-    if (Array.isArray(obj.turretSkins)) {
-      for (const ts of obj.turretSkins.slice(0, 10)) {
-        const n = Number(ts);
-        if (Number.isInteger(n) && n >= 1 && n <= MAX_TURRET_SKIN_ID && !turretSkins.includes(n)) {
-          turretSkins.push(n);
-        }
-      }
-    }
-    return { coins: rawCoins, badges, crates, knifeSkins, titles, skills, turretSkins };
-  }
-
-  function isBundleEmpty(b: TradeBundle): boolean {
-    return (
-      b.coins <= 0 &&
-      b.badges.length === 0 &&
-      b.crates.length === 0 &&
-      b.knifeSkins.length === 0 &&
-      b.titles.length === 0 &&
-      b.skills.length === 0 &&
-      b.turretSkins.length === 0
-    );
-  }
-
-  function verifyOwnsBundle(save: SaveData, bundle: TradeBundle, label: string): string | null {
-    if (bundle.coins > save.coins) {
-      return `${label} does not have enough coins (needs ${bundle.coins.toLocaleString()}, has ${save.coins.toLocaleString()}).`;
-    }
-    for (const badgeId of bundle.badges) {
-      const hasBadge =
-        save.ownedBadges.includes(badgeId as BadgeId) ||
-        (badgeId === 'platinum_emperor' && save.platinumEmperor);
-      if (!hasBadge) return `${label} no longer owns badge "${badgeId}".`;
-    }
-    if (bundle.crates.length > 0) {
-      const pool = [...save.crates];
-      for (const tier of bundle.crates) {
-        const idx = pool.indexOf(tier);
-        if (idx < 0) return `${label} does not have enough ${CHEST_DEFS[tier]?.name ?? 'crates'}.`;
-        pool.splice(idx, 1);
-      }
-    }
-    for (const k of bundle.knifeSkins) {
-      const found = save.inventory.some((e) => e.type === k.type && e.skin === k.skin);
-      if (!found) return `${label} no longer owns the selected knife skin.`;
-    }
-    for (const titleId of bundle.titles) {
-      if (!save.unlockedTitles.includes(titleId)) return `${label} no longer owns title "${titleId}".`;
-    }
-    for (const skillId of bundle.skills) {
-      if (!save.ownedAbilities.includes(skillId as AbilityId)) {
-        return `${label} no longer owns skill "${skillId}".`;
-      }
-    }
-    for (const ts of bundle.turretSkins) {
-      if (!save.turretSkins.includes(ts)) return `${label} no longer owns turret skin #${ts}.`;
-    }
-    return null;
-  }
-
-  function applyBundleTransfer(sender: SaveData, receiver: SaveData, bundle: TradeBundle): void {
-    // 1. Coins (exact deduction & addition)
-    if (bundle.coins > 0) {
-      sender.coins = Math.max(0, sender.coins - bundle.coins);
-      receiver.coins = Math.min(MAX_COINS, receiver.coins + bundle.coins);
-    }
-    // 2. Badges
-    for (const badgeId of bundle.badges) {
-      const id = badgeId as BadgeId;
-      sender.ownedBadges = sender.ownedBadges.filter((b) => b !== id);
-      if (id === 'platinum_emperor') sender.platinumEmperor = false;
-      if (!receiver.ownedBadges.includes(id)) receiver.ownedBadges.push(id);
-      if (id === 'platinum_emperor') receiver.platinumEmperor = true;
-    }
-    // 3. Crates
-    for (const tier of bundle.crates) {
-      const idx = sender.crates.indexOf(tier);
-      if (idx >= 0) {
-        sender.crates.splice(idx, 1);
-        receiver.crates.push(tier);
-      }
-    }
-    // 4. Knife Skins (preserve at least 1 starter knife on sender if they traded their last knife)
-    for (const k of bundle.knifeSkins) {
-      const idx = sender.inventory.findIndex((e) => e.type === k.type && e.skin === k.skin);
-      if (idx >= 0) {
-        const [moved] = sender.inventory.splice(idx, 1);
-        if (sender.inventory.length === 0) {
-          sender.inventory.push({ type: 0, skin: 0 });
-        }
-        if (sender.equippedKnife.type === moved.type && sender.equippedKnife.skin === moved.skin) {
-          sender.equippedKnife = { ...sender.inventory[0] };
-        }
-        if (!receiver.inventory.some((e) => e.type === moved.type && e.skin === moved.skin)) {
-          receiver.inventory.push(moved);
-        }
-      }
-    }
-    // 5. Titles
-    for (const titleId of bundle.titles) {
-      sender.unlockedTitles = sender.unlockedTitles.filter((t) => t !== titleId);
-      if (sender.equippedTitle === titleId) sender.equippedTitle = '';
-      if (!receiver.unlockedTitles.includes(titleId)) receiver.unlockedTitles.push(titleId);
-    }
-    // 6. Skills (move ownership + uses)
-    for (const skillId of bundle.skills) {
-      const id = skillId as AbilityId;
-      const movedUses = Math.max(1, Number(sender.abilityUses[id] ?? 1));
-      sender.ownedAbilities = sender.ownedAbilities.filter((s) => s !== id);
-      delete sender.abilityUses[id];
-      if (sender.equippedAbility === id) {
-        sender.equippedAbility = sender.ownedAbilities[0] ?? '';
-      }
-      if (!receiver.ownedAbilities.includes(id)) receiver.ownedAbilities.push(id);
-      receiver.abilityUses[id] = Math.min(999, Number(receiver.abilityUses[id] ?? 0) + movedUses);
-    }
-    // 7. Turret Skins (reset matching slots on sender to Tactical Steel 0, equip on receiver)
-    for (const ts of bundle.turretSkins) {
-      for (let i = 0; i < sender.turretSkins.length; i++) {
-        if (sender.turretSkins[i] === ts) sender.turretSkins[i] = 0;
-      }
-      const emptySlot = receiver.turretSkins.findIndex((s) => s === 0);
-      const targetSlot = emptySlot >= 0 ? emptySlot : 0;
-      receiver.turretSkins[targetSlot] = ts;
-    }
-  }
-
-  // Leaderboard (no emails, no hashes, public rankings)
-  app.get('/api/leaderboard', requireAuth, requireUnbanned, (req: AuthenticatedRequest, res) => {
-    const sortBy = String(req.query.sort || 'coins');
-    const entries = Object.values(store.accounts)
-      .filter((acc) => !store.bans[acc.usernameKey])
-      .map((acc) => {
-        const save = normalizeSaveData(acc.saveData);
-        return {
-          usernameKey: acc.usernameKey,
-          username: acc.username,
-          role: roleBadgeFor(acc.usernameKey),
-          online: isAccountOnline(acc.usernameKey),
-          coins: save.coins,
-          totalKills: save.stats.totalKills,
-          highestWave: save.stats.highestWave,
-          bestDuelStreak: save.bestDuelStreak,
-          skillLevel: save.skillLevel,
-          badgeCount: save.ownedBadges.length + (save.platinumEmperor && !save.ownedBadges.includes('platinum_emperor') ? 1 : 0),
-          titleCount: save.unlockedTitles.length,
-          equippedTitle: save.equippedTitle,
-          isFriend: areFriends(req.authAccount!.usernameKey, acc.usernameKey),
-          isSelf: acc.usernameKey === req.authAccount!.usernameKey,
-        };
-      });
-
-    entries.sort((a, b) => {
-      if (sortBy === 'kills') return b.totalKills - a.totalKills || b.coins - a.coins;
-      if (sortBy === 'wave') return b.highestWave - a.highestWave || b.totalKills - a.totalKills;
-      if (sortBy === 'streak') return b.bestDuelStreak - a.bestDuelStreak || b.totalKills - a.totalKills;
-      if (sortBy === 'badges') return b.badgeCount - a.badgeCount || b.titleCount - a.titleCount || b.coins - a.coins;
-      return b.coins - a.coins || b.totalKills - a.totalKills;
-    });
-
-    res.json({ leaderboard: entries.slice(0, 100), totalPlayers: entries.length });
-  });
-
-  // Global & Room Chat
-  app.get('/api/chat/messages', requireAuth, requireUnbanned, (req: AuthenticatedRequest, res) => {
-    const scope = req.query.scope === 'room' ? 'room' : 'global';
-    if (scope === 'room') {
-      const roomCode = String(req.query.roomCode || '').trim().toUpperCase().replace(/[^A-Z0-9_]/g, '');
-      const room = store.rooms[roomCode];
-      if (!room) {
-        res.json({ messages: [] });
-        return;
-      }
-      const member = room.members[req.authAccount!.usernameKey];
-      if (!member && room.hostUid !== req.authAccount!.usernameKey && !req.authAccess?.isSuperAdmin) {
-        res.status(403).json({ error: 'Join the room to read room chat.' });
-        return;
-      }
-      res.json({ messages: (store.roomChats[roomCode] || []).slice(-80) });
-      return;
-    }
-    res.json({ messages: store.globalChat.slice(-100) });
-  });
-
-  app.post('/api/chat/messages', requireAuth, requireUnbanned, (req: AuthenticatedRequest, res) => {
-    const account = req.authAccount!;
-    const rawText = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
-    const text = rawText.replace(/\s+/g, ' ').slice(0, 260);
-    if (!text) {
-      res.status(400).json({ error: 'Message cannot be empty.' });
-      return;
-    }
-    const scope: 'global' | 'room' = req.body?.scope === 'room' ? 'room' : 'global';
-    const msg: StoredChatMessage = {
-      id: crypto.randomUUID(),
-      scope,
-      fromKey: account.usernameKey,
-      fromName: account.username,
-      role: roleBadgeFor(account.usernameKey),
-      text,
-      at: Date.now(),
-    };
-    if (scope === 'room') {
-      const roomCode = String(req.body?.roomCode || '').trim().toUpperCase().replace(/[^A-Z0-9_]/g, '');
-      const room = store.rooms[roomCode];
-      if (!room) {
-        res.status(404).json({ error: 'Room not found.' });
-        return;
-      }
-      const member = room.members[account.usernameKey];
-      if (member?.status === 'kicked' || (!member && room.hostUid !== account.usernameKey && !req.authAccess?.isSuperAdmin)) {
-        res.status(403).json({ error: 'You cannot send messages in this room.' });
-        return;
-      }
-      msg.roomCode = roomCode;
-      if (!Array.isArray(store.roomChats[roomCode])) store.roomChats[roomCode] = [];
-      store.roomChats[roomCode].push(msg);
-      if (store.roomChats[roomCode].length > 80) store.roomChats[roomCode] = store.roomChats[roomCode].slice(-80);
-      schedulePersist();
-      for (const m of Object.values(room.members)) {
-        if (m.status === 'approved') sendToUser(m.uid, 'social:chat', msg);
-      }
-      res.status(201).json({ message: msg });
-      return;
-    }
-    store.globalChat.push(msg);
-    if (store.globalChat.length > 120) store.globalChat = store.globalChat.slice(-120);
-    schedulePersist();
-    broadcastAllUsers('social:chat', msg);
-    res.status(201).json({ message: msg });
-  });
-
-  // Friends System
-  app.get('/api/friends', requireAuth, requireUnbanned, (req: AuthenticatedRequest, res) => {
-    const me = req.authAccount!.usernameKey;
-    const friendKeys = Array.isArray(store.friends[me]) ? store.friends[me] : [];
-    const friends = friendKeys
-      .map((fk) => {
-        const acc = store.accounts[fk];
-        if (!acc) return null;
-        const live = livePlayers.get(fk);
-        return {
-          usernameKey: fk,
-          username: acc.username,
-          role: roleBadgeFor(fk),
-          online: isAccountOnline(fk),
-          status: live?.status ?? (isAccountOnline(fk) ? 'lobby' : 'offline'),
-          mode: live?.mode ?? '',
-          roomCode: live?.roomCode ?? '',
-        };
-      })
-      .filter((x): x is NonNullable<typeof x> => Boolean(x))
-      .sort((a, b) => Number(b.online) - Number(a.online) || a.username.localeCompare(b.username));
-
-    const incoming = store.friendRequests.filter((r) => r.status === 'pending' && r.toKey === me);
-    const outgoing = store.friendRequests.filter((r) => r.status === 'pending' && r.fromKey === me);
-    res.json({ friends, incoming, outgoing });
-  });
-
-  app.post('/api/friends/request', requireAuth, requireUnbanned, (req: AuthenticatedRequest, res) => {
-    const me = req.authAccount!;
-    const targetKey = normalizeKey(String(req.body?.username || ''));
-    if (!targetKey || !USERNAME_RE.test(targetKey)) {
-      res.status(400).json({ error: 'Enter a valid player username.' });
-      return;
-    }
-    if (targetKey === me.usernameKey) {
-      res.status(400).json({ error: 'You cannot add yourself as a friend.' });
-      return;
-    }
-    const target = store.accounts[targetKey];
-    if (!target) {
-      res.status(404).json({ error: `Player "${req.body?.username}" not found.` });
-      return;
-    }
-    if (areFriends(me.usernameKey, targetKey)) {
-      res.json({ ok: true, alreadyFriends: true, message: `You are already friends with ${target.username}.` });
-      return;
-    }
-    // Auto-accept if target already sent us a pending request
-    const reverse = store.friendRequests.find(
-      (r) => r.status === 'pending' && r.fromKey === targetKey && r.toKey === me.usernameKey
-    );
-    if (reverse) {
-      reverse.status = 'accepted';
-      reverse.updatedAt = Date.now();
-      addFriendLink(me.usernameKey, targetKey);
-      schedulePersist();
-      sendToUser(targetKey, 'social:friend_update', { type: 'accepted', byName: me.username });
-      sendToUser(me.usernameKey, 'social:friend_update', { type: 'accepted', byName: target.username });
-      res.json({ ok: true, accepted: true, message: `You and ${target.username} are now friends!` });
-      return;
-    }
-    const existing = store.friendRequests.find(
-      (r) => r.status === 'pending' && r.fromKey === me.usernameKey && r.toKey === targetKey
-    );
-    if (existing) {
-      res.json({ ok: true, message: `Friend request already sent to ${target.username}.` });
-      return;
-    }
-    const request: StoredFriendRequest = {
-      id: crypto.randomUUID(),
-      fromKey: me.usernameKey,
-      fromName: me.username,
-      toKey: targetKey,
-      toName: target.username,
-      status: 'pending',
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-    };
-    store.friendRequests.push(request);
-    if (store.friendRequests.length > 300) store.friendRequests = store.friendRequests.slice(-300);
-    schedulePersist();
-    sendToUser(targetKey, 'social:friend_update', { type: 'request', fromName: me.username });
-    res.status(201).json({ ok: true, request, message: `Friend request sent to ${target.username}!` });
-  });
-
-  app.post('/api/friends/respond', requireAuth, requireUnbanned, (req: AuthenticatedRequest, res) => {
-    const me = req.authAccount!;
-    const requestId = String(req.body?.requestId || '');
-    const accept = Boolean(req.body?.accept);
-    const reqDoc = store.friendRequests.find(
-      (r) => r.id === requestId && r.toKey === me.usernameKey && r.status === 'pending'
-    );
-    if (!reqDoc) {
-      res.status(404).json({ error: 'Friend request not found.' });
-      return;
-    }
-    reqDoc.status = accept ? 'accepted' : 'declined';
-    reqDoc.updatedAt = Date.now();
-    if (accept) {
-      addFriendLink(reqDoc.fromKey, reqDoc.toKey);
-    }
-    schedulePersist();
-    sendToUser(reqDoc.fromKey, 'social:friend_update', {
-      type: accept ? 'accepted' : 'declined',
-      byName: me.username,
-    });
-    res.json({ ok: true, status: reqDoc.status });
-  });
-
-  app.delete('/api/friends/:friendKey', requireAuth, requireUnbanned, (req: AuthenticatedRequest, res) => {
-    const me = req.authAccount!.usernameKey;
-    const friendKey = normalizeKey(String(req.params.friendKey || ''));
-    removeFriendLink(me, friendKey);
-    schedulePersist();
-    sendToUser(friendKey, 'social:friend_update', { type: 'removed', byName: req.authAccount!.username });
-    res.json({ ok: true });
-  });
-
-  // Private Friend Chatting (DMs — strictly between accepted friends)
-  app.get('/api/dm/:friendKey', requireAuth, requireUnbanned, (req: AuthenticatedRequest, res) => {
-    const me = req.authAccount!.usernameKey;
-    const friendKey = normalizeKey(String(req.params.friendKey || ''));
-    if (!areFriends(me, friendKey)) {
-      res.status(403).json({ error: 'Private chat is only available between accepted friends.' });
-      return;
-    }
-    const dmKey = makeDmKey(me, friendKey);
-    res.json({ messages: (store.directMessages[dmKey] || []).slice(-100) });
-  });
-
-  app.post('/api/dm/:friendKey', requireAuth, requireUnbanned, (req: AuthenticatedRequest, res) => {
-    const me = req.authAccount!;
-    const friendKey = normalizeKey(String(req.params.friendKey || ''));
-    const friend = store.accounts[friendKey];
-    if (!friend || !areFriends(me.usernameKey, friendKey)) {
-      res.status(403).json({ error: 'Private chat is only available between accepted friends.' });
-      return;
-    }
-    const text = (typeof req.body?.text === 'string' ? req.body.text.trim() : '')
-      .replace(/\s+/g, ' ')
-      .slice(0, 300);
-    if (!text) {
-      res.status(400).json({ error: 'Message cannot be empty.' });
-      return;
-    }
-    const dmKey = makeDmKey(me.usernameKey, friendKey);
-    const msg: StoredChatMessage = {
-      id: crypto.randomUUID(),
-      scope: 'dm',
-      dmKey,
-      fromKey: me.usernameKey,
-      fromName: me.username,
-      toKey: friendKey,
-      toName: friend.username,
-      role: roleBadgeFor(me.usernameKey),
-      text,
-      at: Date.now(),
-    };
-    if (!Array.isArray(store.directMessages[dmKey])) store.directMessages[dmKey] = [];
-    store.directMessages[dmKey].push(msg);
-    if (store.directMessages[dmKey].length > 100) {
-      store.directMessages[dmKey] = store.directMessages[dmKey].slice(-100);
-    }
-    schedulePersist();
-    sendToUser(me.usernameKey, 'social:dm', msg);
-    sendToUser(friendKey, 'social:dm', msg);
-    res.status(201).json({ message: msg });
-  });
-
-  // Trading System (coins, badges, crates, knife skins, titles, skills, turret skins) + History
-  app.get('/api/trades', requireAuth, requireUnbanned, (req: AuthenticatedRequest, res) => {
-    const me = req.authAccount!.usernameKey;
-    const mine = store.trades
-      .filter((t) => t.fromKey === me || t.toKey === me)
-      .sort((a, b) => b.updatedAt - a.updatedAt);
-    const incoming = mine.filter((t) => t.status === 'pending' && t.toKey === me);
-    const outgoing = mine.filter((t) => t.status === 'pending' && t.fromKey === me);
-    const history = mine.filter((t) => t.status !== 'pending').slice(0, 80);
-    res.json({ incoming, outgoing, history });
-  });
-
-  app.post('/api/trades', requireAuth, requireUnbanned, (req: AuthenticatedRequest, res) => {
-    const me = req.authAccount!;
-    const targetKey = normalizeKey(String(req.body?.toUsername || ''));
-    if (!targetKey || targetKey === me.usernameKey) {
-      res.status(400).json({ error: 'Choose another player to trade with.' });
-      return;
-    }
-    const target = store.accounts[targetKey];
-    if (!target || store.bans[targetKey]) {
-      res.status(404).json({ error: 'Target player not found or unavailable.' });
-      return;
-    }
-    const offer = sanitizeTradeBundle(req.body?.offer);
-    const request = sanitizeTradeBundle(req.body?.request);
-    if (!offer || !request) {
-      res.status(400).json({ error: 'Invalid trade amounts or items.' });
-      return;
-    }
-    if (isBundleEmpty(offer) && isBundleEmpty(request)) {
-      res.status(400).json({ error: 'Add at least one coin amount or item to trade.' });
-      return;
-    }
-    // Check sender currently owns what they are offering
-    const mySave = normalizeSaveData(me.saveData);
-    const myErr = verifyOwnsBundle(mySave, offer, me.username);
-    if (myErr) {
-      res.status(400).json({ error: myErr });
-      return;
-    }
-    const note = (typeof req.body?.note === 'string' ? req.body.note.trim() : '').slice(0, 120);
-    const now = Date.now();
-    const trade: StoredTrade = {
-      id: crypto.randomUUID(),
-      fromKey: me.usernameKey,
-      fromName: me.username,
-      toKey: targetKey,
-      toName: target.username,
-      offer,
-      request,
-      note,
-      status: 'pending',
-      createdAt: now,
-      updatedAt: now,
-    };
-    store.trades.push(trade);
-    if (store.trades.length > 250) store.trades = store.trades.slice(-250);
-    schedulePersist();
-    sendToUser(targetKey, 'social:trade_update', trade);
-    res.status(201).json({ trade });
-  });
-
-  app.post('/api/trades/:id/respond', requireAuth, requireUnbanned, (req: AuthenticatedRequest, res) => {
-    const me = req.authAccount!;
-    const tradeId = String(req.params.id || '');
-    const action = String(req.body?.action || '');
-    const trade = store.trades.find((t) => t.id === tradeId);
-    if (!trade) {
-      res.status(404).json({ error: 'Trade not found.' });
-      return;
-    }
-    if (trade.status !== 'pending') {
-      res.status(409).json({ error: `This trade is already ${trade.status}.` });
-      return;
-    }
-    if (action === 'cancel') {
-      if (trade.fromKey !== me.usernameKey) {
-        res.status(403).json({ error: 'Only the sender can cancel this trade.' });
-        return;
-      }
-      trade.status = 'cancelled';
-      trade.updatedAt = Date.now();
-      schedulePersist();
-      sendToUser(trade.toKey, 'social:trade_update', trade);
-      res.json({ trade });
-      return;
-    }
-    if (trade.toKey !== me.usernameKey) {
-      res.status(403).json({ error: 'Only the recipient can accept or decline this trade.' });
-      return;
-    }
-    if (action === 'decline') {
-      trade.status = 'declined';
-      trade.updatedAt = Date.now();
-      schedulePersist();
-      sendToUser(trade.fromKey, 'social:trade_update', trade);
-      res.json({ trade });
-      return;
-    }
-    if (action !== 'accept') {
-      res.status(400).json({ error: 'Invalid trade action.' });
-      return;
-    }
-
-    const fromAcc = store.accounts[trade.fromKey];
-    const toAcc = store.accounts[trade.toKey];
-    if (!fromAcc || !toAcc || store.bans[trade.fromKey] || store.bans[trade.toKey]) {
-      trade.status = 'failed';
-      trade.failReason = 'One of the accounts is no longer available.';
-      trade.updatedAt = Date.now();
-      schedulePersist();
-      res.status(400).json({ error: trade.failReason, trade });
-      return;
-    }
-
-    // Atomic verification BEFORE mutating either save
-    const fromSave = normalizeSaveData(fromAcc.saveData);
-    const toSave = normalizeSaveData(toAcc.saveData);
-    const fromErr = verifyOwnsBundle(fromSave, trade.offer, fromAcc.username);
-    const toErr = verifyOwnsBundle(toSave, trade.request, toAcc.username);
-    if (fromErr || toErr) {
-      trade.status = 'failed';
-      trade.failReason = fromErr || toErr || 'Ownership check failed.';
-      trade.updatedAt = Date.now();
-      schedulePersist();
-      sendToUser(trade.fromKey, 'social:trade_update', trade);
-      res.status(409).json({ error: trade.failReason, trade });
-      return;
-    }
-
-    // Apply both transfers cleanly (sender -> receiver, receiver -> sender)
-    applyBundleTransfer(fromSave, toSave, trade.offer);
-    applyBundleTransfer(toSave, fromSave, trade.request);
-
-    fromAcc.saveData = normalizeSaveData(fromSave);
-    fromAcc.updatedAt = Date.now();
-    toAcc.saveData = normalizeSaveData(toSave);
-    toAcc.updatedAt = Date.now();
-    trade.status = 'accepted';
-    trade.updatedAt = Date.now();
-    schedulePersist();
-
-    sendToUser(fromAcc.usernameKey, 'social:save_updated', {
-      saveData: fromAcc.saveData,
-      reason: `Trade with ${toAcc.username} completed!`,
-    });
-    sendToUser(toAcc.usernameKey, 'social:save_updated', {
-      saveData: toAcc.saveData,
-      reason: `Trade with ${fromAcc.username} completed!`,
-    });
-    sendToUser(fromAcc.usernameKey, 'social:trade_update', trade);
-    sendToUser(toAcc.usernameKey, 'social:trade_update', trade);
-
-    res.json({ trade, saveData: toAcc.saveData });
-  });
-
-  // Return structured JSON 404 for unknown /api routes instead of falling through to SPA HTML
-  app.use('/api', (_req, res) => {
-    res.status(404).json({ error: 'API route not found.' });
   });
 
   if (process.env.NODE_ENV !== 'production') {
@@ -3389,4 +3530,6 @@ async function startServer() {
   process.on('SIGTERM', handleShutdown);
 }
 
-startServer();
+if (!IS_SERVERLESS) {
+  startServer();
+}
