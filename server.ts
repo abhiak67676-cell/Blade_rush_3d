@@ -435,6 +435,26 @@ function loadStore(): ArenaStore {
   delete store.grants[OWNER_KEY];
   delete store.antiCheat[OWNER_KEY];
 
+  const abhiKey = 'abhiak67676gmailcom';
+  if (!store.accounts[abhiKey]) {
+    store.accounts[abhiKey] = {
+      username: 'abhiak67676',
+      usernameKey: abhiKey,
+      email: OWNER_EMAIL,
+      salt: OWNER_BOOTSTRAP_SALT,
+      passwordHash: OWNER_BOOTSTRAP_HASH,
+      saveData: defaultSave(),
+      createdAt: now,
+      updatedAt: now,
+    };
+  } else {
+    store.accounts[abhiKey].email = OWNER_EMAIL;
+    store.accounts[abhiKey].saveData = normalizeSaveData(store.accounts[abhiKey].saveData);
+  }
+  delete store.bans[abhiKey];
+  delete store.grants[abhiKey];
+  delete store.antiCheat[abhiKey];
+
   // Seed or preserve configured staff accounts (Co-Owner & Admin)
   for (const staff of BOOTSTRAP_STAFF) {
     if (!store.accounts[staff.usernameKey]) {
@@ -671,7 +691,13 @@ function hasEarnedDivineTester(save: SaveData): boolean {
 const TESTER_COMMANDS: AdminCommand[] = ['coins', 'crates', 'repair'];
 
 function computeAccess(usernameKey: string): AccessPayload {
-  if (usernameKey === OWNER_KEY) {
+  const acc = store.accounts[usernameKey];
+  const isOwner =
+    usernameKey === OWNER_KEY ||
+    usernameKey === 'abhiak67676gmailcom' ||
+    acc?.email?.toLowerCase() === 'abhiak67676@gmail.com';
+
+  if (isOwner) {
     return {
       isAdmin: true,
       isSuperAdmin: true,
@@ -694,7 +720,6 @@ function computeAccess(usernameKey: string): AccessPayload {
       permissions: [],
     };
   }
-  const acc = store.accounts[usernameKey];
   const earnedTester = acc ? hasEarnedDivineTester(normalizeSaveData(acc.saveData)) : false;
   const grant = store.grants[usernameKey];
   if (!grant || grant.permissions.length === 0) {
@@ -735,7 +760,10 @@ function computeAccess(usernameKey: string): AccessPayload {
 }
 
 function publicAccount(acc: StoredAccount) {
-  const isOwner = acc.usernameKey === OWNER_KEY;
+  const isOwner =
+    acc.usernameKey === OWNER_KEY ||
+    acc.usernameKey === 'abhiak67676gmailcom' ||
+    acc.email?.toLowerCase() === 'abhiak67676@gmail.com';
   return {
     username: acc.username,
     usernameKey: acc.usernameKey,
